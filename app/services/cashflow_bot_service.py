@@ -188,6 +188,169 @@ def send_telegram_message(chat_id, text, reply_markup=None, reply_to_message_id=
         print(f"[CashflowBot] Error sending Telegram message: {e}")
         return None
 
+
+def send_telegram_photo(chat_id, photo_bytes, caption=None, reply_to_message_id=None):
+    token = get_cashflow_bot_token()
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    data = {'chat_id': str(chat_id), 'parse_mode': 'HTML'}
+    if caption:
+        data['caption'] = caption
+    if reply_to_message_id:
+        data['reply_to_message_id'] = reply_to_message_id
+    try:
+        r = requests.post(
+            url,
+            data=data,
+            files={'photo': ('vietqr.png', photo_bytes, 'image/png')},
+            timeout=15
+        )
+        return r.json()
+    except Exception as e:
+        print(f"[CashflowBot] Error sending Telegram photo: {e}")
+        return None
+
+
+_qr_context_cache = {}
+
+
+def _qr_ctx_path(chat_id, kind):
+    import tempfile
+    safe_cid = re.sub(r'[^0-9A-Za-z_-]', '_', str(chat_id))
+    return os.path.join(tempfile.gettempdir(), f"cashflow_qr_{kind}_{safe_cid}.json")
+
+
+def _save_qr_context(chat_id, kind, payload):
+    entry = {'ts': time.time(), 'data': payload}
+    _qr_context_cache[(str(chat_id), kind)] = entry
+    try:
+        with open(_qr_ctx_path(chat_id, kind), 'w', encoding='utf-8') as f:
+            json.dump(entry, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _get_qr_context(chat_id, kind, ttl_seconds=300):
+    entry = _qr_context_cache.get((str(chat_id), kind))
+    if not entry:
+        try:
+            p = _qr_ctx_path(chat_id, kind)
+            if os.path.exists(p):
+                with open(p, 'r', encoding='utf-8') as f:
+                    entry = json.load(f)
+        except Exception:
+            entry = None
+    if not entry:
+        return None
+    if time.time() - entry.get('ts', 0) > ttl_seconds:
+        _pop_qr_context(chat_id, kind)
+        return None
+    return entry.get('data')
+
+
+def _pop_qr_context(chat_id, kind):
+    _qr_context_cache.pop((str(chat_id), kind), None)
+    try:
+        p = _qr_ctx_path(chat_id, kind)
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+VIETQR_BANK_BINS = {
+    'vietinbank': '970415', 'ctg': '970415', 'icb': '970415', 'cong thuong': '970415',
+    'vietcombank': '970436', 'vcb': '970436', 'ngoai thuong': '970436',
+    'mb': '970422', 'mbbank': '970422', 'quan doi': '970422',
+    'techcombank': '970407', 'tcb': '970407', 'ky thuong': '970407',
+    'bidv': '970418', 'dau tu': '970418',
+    'agribank': '970405', 'vba': '970405', 'nong nghiep': '970405',
+    'acb': '970416', 'a chau': '970416',
+    'vpbank': '970432', 'vietnam thinh vuong': '970432',
+    'tpbank': '970423', 'tien phong': '970423',
+    'sacombank': '970403', 'stb': '970403', 'sai gon thuong tin': '970403',
+    'vib': '970441', 'quoc te': '970441',
+    'hdbank': '970437', 'phat trien': '970437',
+    'msb': '970426', 'maritime': '970426', 'hang hai': '970426',
+    'ocb': '970448', 'phuong dong': '970448',
+    'shb': '970443', 'sai gon ha noi': '970443',
+    'seabank': '970440', 'dong nam a': '970440',
+    'eximbank': '970431', 'xuat nhap khau': '970431',
+    'lpbank': '970449', 'lienviet': '970449', 'loc phat': '970449',
+    'namabank': '970428', 'nam a': '970428',
+    'bvbank': '970454', 'ban viet': '970454', 'vietcapital': '970454',
+    'cake': '546034', 'ubank': '546035', 'timo': '963388',
+    'pvcombank': '970412', 'bacabank': '970409', 'abbank': '970425', 'abb': '970425',
+    'vietbank': '970433', 'kienlongbank': '970452', 'ncb': '970419',
+}
+
+
+def resolve_bank_bin(bank_name):
+    norm = normalize_string(bank_name or '')
+    if not norm:
+        return None
+    for key, bin_code in VIETQR_BANK_BINS.items():
+        if key in norm:
+            return bin_code
+    return None
+
+
+def generate_vietqr_png(bank_bin, account_no, account_name, amount, add_info):
+    import base64
+    clean_acc = re.sub(r'\s+', '', str(account_no or ''))
+    clean_info = normalize_string(add_info or '')
+    # Keep uppercase/original case without accents for bank transfer clarity
+    raw_no_accent = unicodedata.normalize('NFD', str(add_info or ''))
+    raw_no_accent = re.sub(r'[\u0300-\u036f]', '', raw_no_accent).replace('đ', 'd').replace('Đ', 'D')
+    raw_no_accent = re.sub(r'[^0-9A-Za-z\s.-]', ' ', raw_no_accent)
+    raw_no_accent = re.sub(r'\s+', ' ', raw_no_accent).strip()[:50]
+
+    payload = {
+        'accountNo': clean_acc,
+        'accountName': str(account_name or '').strip(),
+        'acqId': int(bank_bin),
+        'amount': int(round(float(amount or 0))),
+        'addInfo': raw_no_accent or clean_info[:50],
+        'template': 'compact2',
+    }
+    resp = requests.post('https://api.vietqr.io/v2/generate', json=payload, timeout=12)
+    j = resp.json()
+    qr_data_url = (j.get('data') or {}).get('qrDataURL', '')
+    if not qr_data_url or ',' not in qr_data_url:
+        raise Exception(f"VietQR lỗi: {j.get('desc') or resp.status_code}")
+    b64_part = qr_data_url.split(',', 1)[1]
+    return base64.b64decode(b64_part), payload['addInfo']
+
+
+def parse_qr_text_with_gemini(request_text):
+    api_key = get_gemini_api_key()
+    if not api_key or not request_text:
+        return None
+    prompt = f"""
+Phân tích tin nhắn xin ứng/thanh toán tiền của nhân viên GIDO Logistics sau đây:
+\"\"\"{request_text}\"\"\"
+Trả về CHUẨN JSON:
+{{
+  "amount": <số tiền VNĐ dạng số nguyên, ví dụ "5tr" -> 5000000, "500k" -> 500000, nếu không có số tiền thì 0>,
+  "add_info": "<nội dung chuyển khoản tiếng Việt KHÔNG DẤU, ngắn gọn tối đa 50 ký tự, bắt đầu bằng 'gido ', ví dụ: 'gido ung chi phi lam hang Tan Thanh Dong Nai'>"
+}}
+"""
+    for model in ['gemini-2.5-flash', 'gemini-2.0-flash']:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            r = requests.post(
+                url,
+                json={'contents': [{'parts': [{'text': prompt}]}], 'generationConfig': {'response_mime_type': 'application/json'}},
+                timeout=15
+            )
+            if r.status_code == 200:
+                txt = r.json()['candidates'][0]['content']['parts'][0]['text'].strip()
+                txt = re.sub(r'^```json\s*', '', txt)
+                txt = re.sub(r'\s*```$', '', txt)
+                return json.loads(txt)
+        except Exception:
+            continue
+    return None
+
 def answer_callback_query(callback_query_id, text=None):
     token = get_cashflow_bot_token()
     url = f"https://api.telegram.org/bot{token}/answerCallbackQuery"
@@ -242,12 +405,23 @@ def get_monthly_sheet_name(date_text=None, now=None):
 
     return f"Tháng {month:02d}-{year}", month, year
 
-def extract_receipt_with_gemini(image_b64, mime_type='image/jpeg'):
-    """Gọi Gemini 2.5 Flash để bóc tách thông tin biên lai chuyển khoản"""
-    prompt = """
-Bạn là Kế toán AI của GIDO Logistics. Phân tích biên lai ngân hàng hoặc tài liệu này.
+def extract_receipt_with_gemini(image_b64, mime_type='image/jpeg', caption_text=''):
+    """Gọi Gemini Flash để bóc tách thông tin biên lai chuyển khoản hoặc yêu cầu tạo VietQR"""
+    extra_caption = f'\nTin nhắn / caption đi kèm ảnh:\n"""{caption_text}"""\n' if caption_text else ''
+    prompt = f"""
+Bạn là Kế toán AI của GIDO Logistics. Phân tích hình ảnh này (và tin nhắn đi kèm nếu có).{extra_caption}
+Trước tiên, phân biệt loại ảnh:
+- Nếu ảnh là MÃ QR CHUYỂN KHOẢN / THÔNG TIN TÀI KHOẢN NGÂN HÀNG nhận tiền (chưa chuyển tiền, không có chữ "Chuyển tiền thành công" / "Giao dịch thành công") -> đặt "is_qr_request": true.
+- Nếu ảnh là BIÊN LAI ĐÃ CHUYỂN TIỀN THÀNH CÔNG -> đặt "is_qr_request": false.
+
 Trích xuất thông tin trả về CHUẨN JSON như sau:
-{
+{{
+  "is_qr_request": false,
+  "bank_name": "<tên ngân hàng nếu là QR request, ví dụ VietinBank, MB, VCB, Techcombank...>",
+  "account_no": "<số tài khoản ngân hàng nếu là QR request>",
+  "account_name": "<tên chủ tài khoản IN HOA KHÔNG DẤU nếu là QR request>",
+  "qr_amount": <số tiền yêu cầu chuyển trong tin nhắn đi kèm hoặc trên ảnh (vd "5tr" -> 5000000), nếu không có thì 0>,
+  "qr_add_info": "<nội dung chuyển khoản KHÔNG DẤU ngắn gọn tối đa 50 ký tự bắt đầu bằng 'gido ', ví dụ 'gido ung chi phi lam hang Tan Thanh Dong Nai'>",
   "loai": "THU" hoặc "CHI",
   "so_tien": <số tiền nguyên dương, ví dụ: 15000000>,
   "nguoi_giao_dich": "<tên người gửi nếu THU, nhận nếu CHI>",
@@ -255,7 +429,7 @@ Trích xuất thông tin trả về CHUẨN JSON như sau:
   "nhan_vien": "<LƯƠNG hoặc XUYÊN hoặc TRƯỜNG hoặc ĐỐI TÁC KHÁC hoặc null>",
   "nguon_thu": "<CÔNG TY hoặc HẢI BÂN hoặc THU KHÁC>",
   "ngay_giao_dich": "<ngày giao dịch trên bill, format d-MMM ví dụ: 17-May. Nếu không đọc được thì null>"
-}
+}}
 Lưu ý RẤT QUAN TRỌNG:
 - Báo cáo này là dòng tiền của sếp NGUYỄN SƠN TUẤN.
 - Nếu người NHẬN tiền là Nguyễn Sơn Tuấn (hoặc Tuấn), thì loại giao dịch bắt buộc là "THU".
@@ -336,6 +510,25 @@ def detect_columns(token, sheet_name):
         if len(rows) >= 1:
             header = rows[0]
             sub_header = rows[1] if len(rows) > 1 else []
+            norm_headers = [normalize_string(h) for h in header]
+            if any('chi den' in nh for nh in norm_headers) or any(nh == 'note' for nh in norm_headers):
+                return {
+                    'ngay': 0,
+                    'noi_dung': 1,
+                    'tuan_start': 2,
+                    'tuan_ton': 2,
+                    'thu_cty': 3,
+                    'tuan_chi': 4,
+                    'chi_den': 5,
+                    'note': 6,
+                    'hoa_don': 7,
+                    'link_bill': 8,
+                    'hoan_ung': 9,
+                    'ke_toan': 10,
+                    'ext_id': 11,
+                    'max_col': 12,
+                    'is_simplified': True,
+                }
             for j, h in enumerate(header):
                 nh = normalize_string(h)
                 if 'ngay' in nh: cols['ngay'] = j
@@ -460,7 +653,10 @@ def append_transaction_to_sheet(data, public_img_url):
 
     # Xác định các cột và chuẩn bị dữ liệu
     cols = detect_columns(token, sheet_name) or {}
-    max_c = max(cols.get('max_col', 18), 18)
+    is_simplified = bool(cols.get('is_simplified'))
+    max_c = cols.get('max_col', 12 if is_simplified else 18)
+    if not is_simplified:
+        max_c = max(max_c, 18)
     row_data = [""] * max_c
 
     now = datetime.now()
@@ -482,7 +678,27 @@ def append_transaction_to_sheet(data, public_img_url):
     nhan_vien = data.get('nhan_vien')
     nguon_thu = data.get('nguon_thu')
 
-    if loai == 'THU':
+    nguoi_gd = str(data.get('nguoi_giao_dich') or '').strip()
+    if is_simplified:
+        if loai == 'THU':
+            row_data[cols.get('thu_cty', 3)] = so_tien
+            if nhan_vien:
+                row_data[cols.get('chi_den', 5)] = -so_tien
+                row_data[cols.get('note', 6)] = f"{nhan_vien} - {nguoi_gd}" if nguoi_gd else str(nhan_vien)
+        else:
+            row_data[cols.get('tuan_chi', 4)] = -so_tien
+            row_data[cols.get('chi_den', 5)] = so_tien
+            nv_norm = normalize_string(str(nhan_vien or ''))
+            if 'luong' in nv_norm:
+                nv_label = 'Lương'
+            elif 'xuyen' in nv_norm:
+                nv_label = 'Xuyên'
+            elif 'truong' in nv_norm:
+                nv_label = 'Trường'
+            else:
+                nv_label = 'Đối tác'
+            row_data[cols.get('note', 6)] = f"{nv_label} - {nguoi_gd}" if nguoi_gd else nv_label
+    elif loai == 'THU':
         if nguon_thu == 'CÔNG TY' and 'thu_cty' in cols: row_data[cols['thu_cty']] = so_tien
         elif nguon_thu == 'HẢI BÂN' and 'thu_hb' in cols: row_data[cols['thu_hb']] = so_tien
         elif 'thu_khac' in cols: row_data[cols['thu_khac']] = so_tien
@@ -510,11 +726,11 @@ def append_transaction_to_sheet(data, public_img_url):
             doi_tac_idx = cols.get('doi_tac', 12)
             row_data[doi_tac_idx] = so_tien
 
-    idx_bill = cols.get('link_bill', 14)
+    idx_bill = cols.get('link_bill', 8 if is_simplified else 14)
     if idx_bill < len(row_data):
         row_data[idx_bill] = public_img_url
 
-    # Ghi External ID (UUID / short_id) vào cột R (index 17) để hệ thống đồng bộ nhận diện chuẩn xác
+    # Ghi External ID (UUID / short_id) để hệ thống đồng bộ nhận diện chuẩn xác
     short_id = ''
     if '/bill/' in public_img_url:
         short_id = public_img_url.split('/bill/')[-1].split('?')[0]
@@ -523,8 +739,9 @@ def append_transaction_to_sheet(data, public_img_url):
     if not short_id:
         short_id = 'gido_' + hex(int(time.time() * 1000))[2:]
 
-    if len(row_data) > 17:
-        row_data[17] = short_id
+    idx_ext = cols.get('ext_id', 11 if is_simplified else 17)
+    if idx_ext < len(row_data):
+        row_data[idx_ext] = short_id
 
     # Ghi dòng dữ liệu
     col_letter = 'R' if len(row_data) >= 18 else chr(64 + len(row_data))
@@ -738,7 +955,12 @@ def handle_telegram_update(update):
                 mime_type = doc_mime or ('application/pdf' if file_name.endswith('.pdf') else 'image/jpeg')
 
         if file_id:
-            load_msg = send_telegram_message(chat_id, "⏳ Mắt thần AI đang đọc biên lai ngân hàng, sếp đợi 5 giây...", reply_to_message_id=msg_id)
+            caption = (msg.get('caption') or '').strip()
+            reply_text = ((msg.get('reply_to_message') or {}).get('text') or (msg.get('reply_to_message') or {}).get('caption') or '').strip()
+            pending_qr_text = _get_qr_context(chat_id, 'text') or ''
+            effective_caption = caption or reply_text or pending_qr_text
+
+            load_msg = send_telegram_message(chat_id, "⏳ Mắt thần AI đang đọc ảnh, sếp đợi 5 giây...", reply_to_message_id=msg_id)
             try:
                 # 1. Tải file từ Telegram API
                 bot_token = get_cashflow_bot_token()
@@ -757,7 +979,58 @@ def handle_telegram_update(update):
                 image_b64 = base64.b64encode(image_bytes).decode('utf-8')
 
                 # 2. Phân tích với Gemini AI
-                ai_data = extract_receipt_with_gemini(image_b64, mime_type)
+                if effective_caption:
+                    ai_data = extract_receipt_with_gemini(image_b64, mime_type, effective_caption)
+                else:
+                    ai_data = extract_receipt_with_gemini(image_b64, mime_type)
+
+                if ai_data and ai_data.get('is_qr_request'):
+                    bank_name = ai_data.get('bank_name') or ''
+                    bank_bin = resolve_bank_bin(bank_name)
+                    account_no = re.sub(r'\s+', '', str(ai_data.get('account_no') or ''))
+                    account_name = str(ai_data.get('account_name') or '').strip()
+                    qr_amount = float(ai_data.get('qr_amount') or 0)
+                    qr_add_info = str(ai_data.get('qr_add_info') or '').strip()
+
+                    if load_msg and 'result' in load_msg:
+                        delete_telegram_message(chat_id, load_msg['result']['message_id'])
+
+                    if not bank_bin or not account_no:
+                        send_telegram_message(
+                            chat_id,
+                            "❌ Không nhận diện được ngân hàng hoặc số tài khoản từ ảnh QR này. Sếp gửi rõ hơn giúp em nhé.",
+                            reply_to_message_id=msg_id
+                        )
+                        return {'ok': True}
+
+                    if qr_amount <= 0:
+                        _save_qr_context(chat_id, 'bank', {
+                            'bank_name': bank_name,
+                            'bank_bin': bank_bin,
+                            'account_no': account_no,
+                            'account_name': account_name,
+                        })
+                        send_telegram_message(
+                            chat_id,
+                            f"📷 Đã nhận QR của <b>{html.escape(account_name or account_no)}</b> ({html.escape(bank_name)} - <code>{html.escape(account_no)}</code>).\n"
+                            f"👉 Sếp nhắn <b>số tiền + nội dung</b> (VD: <code>5tr ung lam hang Tan Thanh Dong Nai</code>) để em sinh mã QR chuyển khoản ngay nhé!",
+                            reply_to_message_id=msg_id
+                        )
+                        return {'ok': True}
+
+                    png_bytes, clean_note = generate_vietqr_png(bank_bin, account_no, account_name, qr_amount, qr_add_info)
+                    _pop_qr_context(chat_id, 'text')
+                    _pop_qr_context(chat_id, 'bank')
+                    qr_caption = (
+                        f"📲 <b>MÃ QR CHUYỂN KHOẢN SẴN SỐ TIỀN</b>\n\n"
+                        f"🏦 <b>Ngân hàng:</b> {html.escape(bank_name)}\n"
+                        f"💳 <b>STK:</b> <code>{html.escape(account_no)}</code> — <b>{html.escape(account_name)}</b>\n"
+                        f"💰 <b>Số tiền:</b> <b>{format_money_vn(qr_amount)} VNĐ</b>\n"
+                        f"📝 <b>Nội dung CK:</b> <code>{html.escape(clean_note)}</code>\n\n"
+                        f"<i>Quét mã xong sếp gửi ảnh bill thành công vào đây để bot tự vào sổ nhé!</i>"
+                    )
+                    send_telegram_photo(chat_id, png_bytes, caption=qr_caption, reply_to_message_id=msg_id)
+                    return {'ok': True}
 
                 # 3. Tạo mã định danh và lưu trữ ảnh ngay lập tức vào Supabase / PostgreSQL
                 short_id = 'gido_' + hex(int(time.time() * 1000))[2:]
@@ -863,9 +1136,40 @@ def handle_telegram_update(update):
         elif text in ('/start', '/help', 'menu', '/bd'):
             welcome = (
                 f"👋 Chào sếp! Em là <b>Bot Theo Dõi Dòng Tiền GIDO</b>.\n\n"
-                f"📸 Sếp chỉ cần <b>gửi ảnh bill chuyển khoản ngân hàng</b> vào đây, AI sẽ tự động đọc tiền, phân loại và lưu ảnh lên <b>Supabase</b>!\n\n"
+                f"📸 Sếp chỉ cần <b>gửi ảnh bill chuyển khoản ngân hàng</b> vào đây, AI sẽ tự động đọc tiền, phân loại và lưu ảnh lên <b>Supabase</b>!\n"
+                f"📲 Hoặc gửi <b>ảnh QR + tin nhắn xin ứng</b>, bot sẽ tự sinh lại <b>mã QR điền sẵn số tiền & nội dung</b> để sếp quét luôn!\n\n"
                 f"👉 Gõ <code>/bc</code> để xem tổng quan tồn quỹ và tiền nhân viên đang giữ."
             )
             send_telegram_message(chat_id, welcome, reply_to_message_id=msg_id)
+        elif text and not text.startswith('/'):
+            pending_bank = _get_qr_context(chat_id, 'bank')
+            if pending_bank:
+                parsed = parse_qr_text_with_gemini(text)
+                if parsed and float(parsed.get('amount') or 0) > 0:
+                    try:
+                        png_bytes, clean_note = generate_vietqr_png(
+                            pending_bank['bank_bin'],
+                            pending_bank['account_no'],
+                            pending_bank.get('account_name', ''),
+                            parsed['amount'],
+                            parsed.get('add_info') or 'gido tt'
+                        )
+                        _pop_qr_context(chat_id, 'bank')
+                        _pop_qr_context(chat_id, 'text')
+                        qr_caption = (
+                            f"📲 <b>MÃ QR CHUYỂN KHOẢN SẴN SỐ TIỀN</b>\n\n"
+                            f"🏦 <b>Ngân hàng:</b> {html.escape(pending_bank.get('bank_name') or '')}\n"
+                            f"💳 <b>STK:</b> <code>{html.escape(pending_bank['account_no'])}</code> — <b>{html.escape(pending_bank.get('account_name') or '')}</b>\n"
+                            f"💰 <b>Số tiền:</b> <b>{format_money_vn(parsed['amount'])} VNĐ</b>\n"
+                            f"📝 <b>Nội dung CK:</b> <code>{html.escape(clean_note)}</code>\n\n"
+                            f"<i>Quét mã xong sếp gửi ảnh bill thành công vào đây để bot tự vào sổ nhé!</i>"
+                        )
+                        send_telegram_photo(chat_id, png_bytes, caption=qr_caption, reply_to_message_id=msg_id)
+                        return {'ok': True}
+                    except Exception as qr_err:
+                        send_telegram_message(chat_id, f"❌ Lỗi tạo VietQR: {html.escape(str(qr_err))}", reply_to_message_id=msg_id)
+                        return {'ok': True}
+            if re.search(r'(\d+\s*(tr|triệu|trieu|k|m|nghìn|nghin)|\d{1,3}([.,]\d{3})+)', text, re.IGNORECASE):
+                _save_qr_context(chat_id, 'text', text)
 
     return {'ok': True}

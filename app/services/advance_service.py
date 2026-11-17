@@ -343,6 +343,12 @@ def sync_month_from_google(month, year):
 
             import unicodedata
 
+            header_row_norm = [
+                unicodedata.normalize('NFKD', str(c)).encode('ascii', 'ignore').decode('ascii').lower()
+                for c in (rows[4] if len(rows) > 4 else [])
+            ]
+            is_simplified = any('chi den' in h for h in header_row_norm) or any(h.strip() == 'note' for h in header_row_norm)
+
             for idx, row in enumerate(rows):
                 if idx < 6:
                     continue
@@ -367,38 +373,68 @@ def sync_month_from_google(month, year):
 
                 # Nếu có nội dung hoặc có ngày
                 if first_col or second_col:
-                    l_thu = clean_amount(row[9]) if len(row) > 9 else 0.0
-                    l_chi = clean_amount(row[10]) if len(row) > 10 else 0.0
+                    if is_simplified:
+                        chi_den_amt = clean_amount(row[5]) if len(row) > 5 else 0.0
+                        note_str = str(row[6]).strip() if len(row) > 6 and row[6] else ''
+                        note_norm = unicodedata.normalize('NFKD', note_str).encode('ascii', 'ignore').decode('ascii').lower()
+                        x_amt = chi_den_amt if 'xuyen' in note_norm else 0.0
+                        l_thu = chi_den_amt if 'luong' in note_norm else 0.0
+                        t_amt = chi_den_amt if 'truong' in note_norm else 0.0
+                        p_amt = chi_den_amt if (x_amt == 0.0 and l_thu == 0.0 and t_amt == 0.0) else 0.0
+                        trans = {
+                            'row_index': idx + 1,
+                            'trans_date': clean_date_vn(first_col, default_year=year),
+                            'content': second_col,
+                            'tuan_ton': clean_amount(row[2]) if len(row) > 2 else 0.0,
+                            'tuan_thu_cty': clean_amount(row[3]) if len(row) > 3 else 0.0,
+                            'tuan_thu_haiban': 0.0,
+                            'tuan_thu_khac': 0.0,
+                            'tuan_chi_haiban_cty': 0.0,
+                            'tuan_chi': clean_amount(row[4]) if len(row) > 4 else 0.0,
+                            'xuyen_amount': x_amt,
+                            'luong_thu': l_thu,
+                            'luong_chi': 0.0,
+                            'truong_amount': t_amt,
+                            'partner_amount': p_amt,
+                            'partner_invoice': str(row[7]).strip() if len(row) > 7 and row[7] else '',
+                            'bill_link': str(row[8]).strip() if len(row) > 8 and row[8] else '',
+                            'advance_refund': str(row[9]).strip() if len(row) > 9 and row[9] else '',
+                            'accounting_status': str(row[10]).strip() if len(row) > 10 and row[10] else '',
+                            'raw_ext_id': str(row[11]).strip() if len(row) > 11 and str(row[11]).strip() else None
+                        }
+                    else:
+                        l_thu = clean_amount(row[9]) if len(row) > 9 else 0.0
+                        l_chi = clean_amount(row[10]) if len(row) > 10 else 0.0
 
-                    # Chuẩn hóa nếu nội dung ghi rõ là lương chi ra nhưng nằm ở cột thu
-                    norm_desc = second_col.lower()
-                    if 'lương' in norm_desc or 'luong' in norm_desc:
-                        if ('về cho' in norm_desc or 'tra cho' in norm_desc or 'chi cho' in norm_desc or 'chi ra' in norm_desc):
-                            if l_thu > 0 and l_chi == 0:
-                                l_chi = l_thu
-                                l_thu = 0.0
+                        # Chuẩn hóa nếu nội dung ghi rõ là lương chi ra nhưng nằm ở cột thu
+                        norm_desc = second_col.lower()
+                        if 'lương' in norm_desc or 'luong' in norm_desc:
+                            if ('về cho' in norm_desc or 'tra cho' in norm_desc or 'chi cho' in norm_desc or 'chi ra' in norm_desc):
+                                if l_thu > 0 and l_chi == 0:
+                                    l_chi = l_thu
+                                    l_thu = 0.0
 
-                    trans = {
-                        'row_index': idx + 1,
-                        'trans_date': clean_date_vn(first_col, default_year=year),
-                        'content': second_col,
-                        'tuan_ton': clean_amount(row[2]) if len(row) > 2 else 0.0,
-                        'tuan_thu_cty': clean_amount(row[3]) if len(row) > 3 else 0.0,
-                        'tuan_thu_haiban': clean_amount(row[4]) if len(row) > 4 else 0.0,
-                        'tuan_thu_khac': clean_amount(row[5]) if len(row) > 5 else 0.0,
-                        'tuan_chi_haiban_cty': clean_amount(row[6]) if len(row) > 6 else 0.0,
-                        'tuan_chi': clean_amount(row[7]) if len(row) > 7 else 0.0,
-                        'xuyen_amount': clean_amount(row[8]) if len(row) > 8 else 0.0,
-                        'luong_thu': l_thu,
-                        'luong_chi': l_chi,
-                        'truong_amount': clean_amount(row[11]) if len(row) > 11 else 0.0,
-                        'partner_amount': clean_amount(row[12]) if len(row) > 12 else 0.0,
-                        'partner_invoice': str(row[13]).strip() if len(row) > 13 and row[13] else '',
-                        'bill_link': str(row[14]).strip() if len(row) > 14 and row[14] else '',
-                        'advance_refund': str(row[15]).strip() if len(row) > 15 and row[15] else '',
-                        'accounting_status': str(row[16]).strip() if len(row) > 16 and row[16] else '',
-                        'raw_ext_id': str(row[17]).strip() if len(row) > 17 and str(row[17]).strip() else None
-                    }
+                        trans = {
+                            'row_index': idx + 1,
+                            'trans_date': clean_date_vn(first_col, default_year=year),
+                            'content': second_col,
+                            'tuan_ton': clean_amount(row[2]) if len(row) > 2 else 0.0,
+                            'tuan_thu_cty': clean_amount(row[3]) if len(row) > 3 else 0.0,
+                            'tuan_thu_haiban': clean_amount(row[4]) if len(row) > 4 else 0.0,
+                            'tuan_thu_khac': clean_amount(row[5]) if len(row) > 5 else 0.0,
+                            'tuan_chi_haiban_cty': clean_amount(row[6]) if len(row) > 6 else 0.0,
+                            'tuan_chi': clean_amount(row[7]) if len(row) > 7 else 0.0,
+                            'xuyen_amount': clean_amount(row[8]) if len(row) > 8 else 0.0,
+                            'luong_thu': l_thu,
+                            'luong_chi': l_chi,
+                            'truong_amount': clean_amount(row[11]) if len(row) > 11 else 0.0,
+                            'partner_amount': clean_amount(row[12]) if len(row) > 12 else 0.0,
+                            'partner_invoice': str(row[13]).strip() if len(row) > 13 and row[13] else '',
+                            'bill_link': str(row[14]).strip() if len(row) > 14 and row[14] else '',
+                            'advance_refund': str(row[15]).strip() if len(row) > 15 and row[15] else '',
+                            'accounting_status': str(row[16]).strip() if len(row) > 16 and row[16] else '',
+                            'raw_ext_id': str(row[17]).strip() if len(row) > 17 and str(row[17]).strip() else None
+                        }
                     transactions_data.append(trans)
 
             # Tính toán hoặc lấy tổng
@@ -419,24 +455,28 @@ def sync_month_from_google(month, year):
                 closing_bal = clean_amount(totals_row[2]) if len(totals_row) > 2 else 0.0
                 if len(totals_row) > 3 and clean_amount(totals_row[3]):
                     tot_cty = clean_amount(totals_row[3])
-                if len(totals_row) > 4 and clean_amount(totals_row[4]):
-                    tot_haiban = clean_amount(totals_row[4])
-                if len(totals_row) > 5 and clean_amount(totals_row[5]):
-                    tot_khac = clean_amount(totals_row[5])
-                if len(totals_row) > 6 and clean_amount(totals_row[6]):
-                    tot_hb_cty = clean_amount(totals_row[6])
-                if len(totals_row) > 7 and clean_amount(totals_row[7]):
-                    tot_spent = clean_amount(totals_row[7])
-                if len(totals_row) > 8 and clean_amount(totals_row[8]):
-                    tot_xuyen = clean_amount(totals_row[8])
-                if len(totals_row) > 9 and clean_amount(totals_row[9]):
-                    tot_luong_thu = clean_amount(totals_row[9])
-                if len(totals_row) > 10 and clean_amount(totals_row[10]):
-                    tot_luong_chi = clean_amount(totals_row[10])
-                if len(totals_row) > 11 and clean_amount(totals_row[11]):
-                    tot_truong = clean_amount(totals_row[11])
-                if len(totals_row) > 12 and clean_amount(totals_row[12]):
-                    tot_partner = clean_amount(totals_row[12])
+                if is_simplified:
+                    if len(totals_row) > 4 and clean_amount(totals_row[4]):
+                        tot_spent = clean_amount(totals_row[4])
+                else:
+                    if len(totals_row) > 4 and clean_amount(totals_row[4]):
+                        tot_haiban = clean_amount(totals_row[4])
+                    if len(totals_row) > 5 and clean_amount(totals_row[5]):
+                        tot_khac = clean_amount(totals_row[5])
+                    if len(totals_row) > 6 and clean_amount(totals_row[6]):
+                        tot_hb_cty = clean_amount(totals_row[6])
+                    if len(totals_row) > 7 and clean_amount(totals_row[7]):
+                        tot_spent = clean_amount(totals_row[7])
+                    if len(totals_row) > 8 and clean_amount(totals_row[8]):
+                        tot_xuyen = clean_amount(totals_row[8])
+                    if len(totals_row) > 9 and clean_amount(totals_row[9]):
+                        tot_luong_thu = clean_amount(totals_row[9])
+                    if len(totals_row) > 10 and clean_amount(totals_row[10]):
+                        tot_luong_chi = clean_amount(totals_row[10])
+                    if len(totals_row) > 11 and clean_amount(totals_row[11]):
+                        tot_truong = clean_amount(totals_row[11])
+                    if len(totals_row) > 12 and clean_amount(totals_row[12]):
+                        tot_partner = clean_amount(totals_row[12])
 
             # Lấy tồn tháng trước nếu có để làm opening balance
             prev_month = 12 if month == 1 else month - 1
