@@ -4,7 +4,7 @@ Service `gido-gemini-oregon-probe` chạy từ nhánh `codex/gemini-oregon-probe
 
 Trong Environment của **service thử**, giữ `GEMINI_API_KEY` và cấu hình thêm hai biến sau:
 
-- `GIDO_TEST_TELEGRAM_BOT_TOKEN`: token của một bot riêng có username kết thúc bằng `_test_bot`.
+- `GIDO_TEST_TELEGRAM_BOT_TOKEN`: token của bot thử riêng `@gidobaocao_bot`. Ứng dụng xác minh username và dừng nếu bot đã có webhook trỏ đến URL khác.
 - `GIDO_TEST_TELEGRAM_CHAT_ID`: ID cuộc trò chuyện riêng với bot thử. Ảnh từ nhóm và từ tài khoản khác bị bỏ qua.
 
 Khi có đủ biến, service dùng `getMe` xác minh danh tính trước khi đăng ký webhook `/telegram-test-webhook`. Không đưa token hoặc key vào mã nguồn, log hay tin nhắn. Khi chưa có token thử, service chỉ chạy kiểm tra Gemini bằng ảnh màu đỏ tự tạo.

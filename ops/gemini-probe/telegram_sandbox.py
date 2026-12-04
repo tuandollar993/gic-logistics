@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 TEST_HOST = 'gido-gemini-oregon-probe.onrender.com'
+TEST_BOT_USERNAME = 'gidobaocao_bot'
 
 
 class SandboxError(RuntimeError):
@@ -136,8 +137,11 @@ class TestBot:
         try:
             identity = self.api('getMe')
             username = str(identity.get('username', '')).lower()
-            if not re.fullmatch(r'[a-z0-9_]{1,23}_test_bot', username):
-                raise SandboxError('từ chối đăng ký webhook vì bot phải có tên kết thúc bằng _test_bot')
+            if identity.get('is_bot') is not True or username != TEST_BOT_USERNAME:
+                raise SandboxError(f'webhook thử chỉ dành cho @{TEST_BOT_USERNAME}')
+            existing_url = self.api('getWebhookInfo').get('url')
+            if existing_url not in ('', self.webhook):
+                raise SandboxError('bot thử đã có webhook khác')
             self.api('setWebhook', url=self.webhook, secret_token=self._secret,
                      allowed_updates=['message', 'callback_query'])
         except (AttributeError, SandboxError) as exc:

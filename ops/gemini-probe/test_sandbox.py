@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from server import read_receipt, red_png
 from telegram_sandbox import SandboxError, TestBot, TestLedger, validate_receipt
@@ -48,10 +48,32 @@ class TelegramSandboxTests(unittest.TestCase):
         self.parser.assert_not_called()
 
     def test_production_bot_token_cannot_register(self):
-        self.bot.api.return_value = {'username': 'gidotien_bot'}
+        self.bot.api.return_value = {'username': 'gidotien_bot', 'is_bot': True}
         self.bot.start()
         self.bot.api.assert_called_once_with('getMe')
         self.assertFalse(self.bot.active)
+
+    def test_approved_bot_registers_only_with_no_conflicting_webhook(self):
+        for existing_url in ('', self.bot.webhook, 'https://another-service.example/webhook'):
+            with self.subTest(existing_url=existing_url), patch('telegram_sandbox.threading.Thread') as worker:
+                self.bot.active = False
+                self.bot.api.reset_mock()
+                self.bot.api.side_effect = [
+                    {'username': 'gidobaocao_bot', 'is_bot': True},
+                    {'url': existing_url},
+                    True,
+                ]
+                self.bot.start()
+                expected_calls = [call('getMe'), call('getWebhookInfo')]
+                if existing_url in ('', self.bot.webhook):
+                    expected_calls.append(call('setWebhook', url=self.bot.webhook, secret_token=self.bot._secret,
+                                               allowed_updates=['message', 'callback_query']))
+                    worker.return_value.start.assert_called_once()
+                    self.assertTrue(self.bot.active)
+                else:
+                    worker.assert_not_called()
+                    self.assertFalse(self.bot.active)
+                self.assertEqual(self.bot.api.call_args_list, expected_calls)
 
     def test_invalid_image_data_is_rejected_without_confirmation(self):
         self.parser.side_effect = SandboxError('Ảnh chưa đủ rõ.')
