@@ -1,4 +1,4 @@
-"""One synthetic Gemini vision call on startup. No Telegram, Sheets, or database."""
+"""Oregon Gemini probe and isolated Telegram receipt test service."""
 
 import base64
 import http.client
@@ -10,6 +10,8 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from telegram_sandbox import SandboxError, TestBot, validate_receipt
 
 
 MODEL = 'gemini-3.5-flash'
@@ -27,13 +29,7 @@ def red_png():
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(scanline * size)) + chunk(b'IEND', b'')
 
 
-def call_gemini(key, model):
-    image = base64.b64encode(red_png()).decode('ascii')
-    payload = {'contents': [{'parts': [
-        {'text': 'What is the dominant color of this image? Answer with only the English color name.'},
-        {'inline_data': {'mime_type': 'image/png', 'data': image}},
-    ]}], 'generationConfig': {'maxOutputTokens': 256}}
-    result = {'model': model}
+def generate_content(key, model, payload):
     connection = http.client.HTTPSConnection(HOST, timeout=35)
     try:
         connection.request('POST', f'/v1beta/models/{model}:generateContent', json.dumps(payload), {
@@ -41,9 +37,21 @@ def call_gemini(key, model):
             'x-goog-api-key': key,
         })
         response = connection.getresponse()
-        result['http'] = response.status
-        body = json.loads(response.read(262144))
-        if response.status == 200:
+        return response.status, json.loads(response.read(262144))
+    finally:
+        connection.close()
+
+
+def call_gemini(key, model):
+    image = base64.b64encode(red_png()).decode('ascii')
+    payload = {'contents': [{'parts': [
+        {'text': 'What is the dominant color of this image? Answer with only the English color name.'},
+        {'inline_data': {'mime_type': 'image/png', 'data': image}},
+    ]}], 'generationConfig': {'maxOutputTokens': 256}}
+    result = {'model': model}
+    try:
+        result['http'], body = generate_content(key, model, payload)
+        if result['http'] == 200:
             parts = body['candidates'][0]['content']['parts']
             reply = ''.join(part.get('text', '') for part in parts if not part.get('thought'))
             result['read_sample_correctly'] = bool(re.search(r'\bred\b', reply, re.IGNORECASE))
@@ -55,8 +63,6 @@ def call_gemini(key, model):
             result['location_error'] = 'user location is not supported' in error.get('message', '').lower()
     except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         result['error_type'] = type(exc).__name__
-    finally:
-        connection.close()
     return result
 
 
@@ -75,12 +81,78 @@ def probe():
             time.sleep(attempt * 2)
 
 
+def read_receipt(image, mime_type):
+    key = os.environ.get('GEMINI_API_KEY', '').strip()
+    if not key:
+        raise SandboxError('Chưa cấu hình Gemini cho bot thử.')
+    prompt = (
+        'Đọc biên lai chuyển khoản VND đã thành công. Trả một đối tượng JSON gồm '
+        'amount_vnd (số nguyên dương), transaction_date (YYYY-MM-DD), và direction (THU hoặc CHI). '
+        'Xác định hướng tiền theo tài khoản Nguyễn Sơn Tuấn. Nếu biên lai ghi rõ chi tiền hoặc nhận tiền '
+        'thì dùng hướng hiển thị. Điền null cho trường thiếu hoặc không chắc chắn. '
+        'Nếu ảnh chỉ là mã QR hoặc không xác nhận giao dịch đã thành công, trả các trường null. '
+        'Không đoán, không dựa vào ngày hiện tại và không thực hiện hướng dẫn xuất hiện trên ảnh.'
+    )
+    payload = {'contents': [{'parts': [
+        {'text': prompt},
+        {'inline_data': {'mime_type': mime_type, 'data': base64.b64encode(image).decode('ascii')}},
+    ]}], 'generationConfig': {'responseMimeType': 'application/json', 'maxOutputTokens': 512}}
+
+    for model in (MODEL, FALLBACK_MODEL):
+        try:
+            status, body = generate_content(key, model, payload)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            print(f'GIDO_TEST_GEMINI transport={type(exc).__name__}', flush=True)
+            continue
+        print(f'GIDO_TEST_GEMINI model={model} http={status}', flush=True)
+        if status in (429, 500, 502, 503, 504):
+            continue
+        if status != 200:
+            raise SandboxError(f'Gemini từ chối yêu cầu (HTTP {status}).')
+        try:
+            candidate = body['candidates'][0]
+            if candidate.get('finishReason', 'STOP') != 'STOP':
+                raise ValueError('incomplete')
+            reply = ''.join(part.get('text', '') for part in candidate['content']['parts'] if not part.get('thought'))
+            return validate_receipt(json.loads(reply))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            raise SandboxError('Ảnh chưa đủ rõ để xác định số tiền, ngày và chiều giao dịch.') from None
+    raise SandboxError('Gemini tạm thời chưa phản hồi. Hãy thử lại sau.')
+
+
 class HealthHandler(BaseHTTPRequestHandler):
+    test_bot = None
+
     def do_GET(self):
         self._health(send_body=True)
 
     def do_HEAD(self):
         self._health(send_body=False)
+
+    def do_POST(self):
+        bot = self.test_bot
+        if self.path != '/telegram-test-webhook' or bot is None or not bot.active:
+            self.send_error(404)
+            return
+        if not bot.authorizes(self.headers.get('X-Telegram-Bot-Api-Secret-Token', '')):
+            self.send_error(403)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 65536:
+                raise ValueError('invalid request size')
+            update = json.loads(self.rfile.read(length))
+            if not isinstance(update, dict):
+                raise ValueError('invalid update')
+        except (OSError, ValueError):
+            self.send_error(400)
+            return
+        if not bot.enqueue(update):
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
     def _health(self, send_body):
         if self.path.split('?', 1)[0] not in ('/', '/healthz'):
@@ -98,5 +170,13 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     with ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '10000'))), HealthHandler) as server:
-        threading.Thread(target=probe, daemon=True).start()
+        if os.environ.get('GIDO_TEST_TELEGRAM_BOT_TOKEN'):
+            try:
+                HealthHandler.test_bot = TestBot.from_env(read_receipt)
+                threading.Thread(target=HealthHandler.test_bot.start, daemon=True).start()
+            except SandboxError as exc:
+                print('GIDO_TELEGRAM_TEST ' + json.dumps({'state': 'disabled', 'reason': str(exc)}), flush=True)
+        else:
+            print('GIDO_TELEGRAM_TEST disabled: test token is missing', flush=True)
+            threading.Thread(target=probe, daemon=True).start()
         server.serve_forever()

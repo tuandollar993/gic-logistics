@@ -1,0 +1,78 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from server import read_receipt, red_png
+from telegram_sandbox import SandboxError, TestBot, TestLedger, validate_receipt
+
+
+class TelegramSandboxTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.ledger = TestLedger(Path(temporary.name) / 'ledger.sqlite3')
+        self.parser = Mock(return_value=(2_000_000, '2026-12-03', 'CHI'))
+        self.bot = TestBot('99999:fake-fixture-not-a-real-token', 12345,
+                           'https://gido-gemini-oregon-probe.onrender.com/telegram-test-webhook', self.parser, self.ledger)
+        self.bot.api = Mock(return_value={'file_path': 'photos/file_1.png'})
+        self.bot._request = Mock(return_value=red_png())
+        self.bot.send = Mock()
+        self.chat = {'id': 12345, 'type': 'private'}
+        self.photo = {'message': {'chat': self.chat, 'from': {'id': 12345}, 'photo': [{'file_id': 'fixture-file'}]}}
+
+    def test_preview_confirmation_and_photo_replay(self):
+        self.bot.handle(self.photo)
+        self.assertIn('2.000.000 đ', self.bot.send.call_args.args[0])
+        self.assertIn('2026-12-03', self.bot.send.call_args.args[0])
+        button = self.bot.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.assertEqual(button, 'confirm-test:1')
+
+        self.bot.handle(self.photo)
+        self.assertEqual(self.parser.call_count, 1)
+        callback = {'callback_query': {'id': 'fixture-click', 'data': button, 'from': {'id': 12345},
+                                       'message': {'chat': self.chat}}}
+        self.bot.handle(callback)
+        self.assertEqual(self.bot.api.call_args.kwargs['text'], 'Đã ghi sổ thử.')
+        self.bot.handle(callback)
+        self.assertIn('đã ghi', self.bot.api.call_args.kwargs['text'])
+        self.bot.handle(self.photo)
+        self.assertIn('dòng #1', self.bot.send.call_args.args[0])
+        self.assertEqual(self.parser.call_count, 1)
+
+    def test_unapproved_chat_does_not_download_or_parse(self):
+        self.photo['message']['chat'] = {'id': 67890, 'type': 'private'}
+        self.bot.handle(self.photo)
+        self.bot.api.assert_not_called()
+        self.bot._request.assert_not_called()
+        self.parser.assert_not_called()
+
+    def test_production_bot_token_cannot_register(self):
+        self.bot.api.return_value = {'username': 'gidotien_bot'}
+        self.bot.start()
+        self.bot.api.assert_called_once_with('getMe')
+        self.assertFalse(self.bot.active)
+
+    def test_invalid_image_data_is_rejected_without_confirmation(self):
+        self.parser.side_effect = SandboxError('Ảnh chưa đủ rõ.')
+        self.bot.handle(self.photo)
+        self.bot.send.assert_called_once_with('Ảnh chưa đủ rõ.')
+
+    def test_receipt_validator_rejects_uncertain_amount_or_date(self):
+        for invalid_amount, invalid_date in [(0, '2026-12-03'), (True, '2026-12-03'), (50, '2026-02-30'), (50, '3-Dec')]:
+            with self.subTest(invalid_amount=invalid_amount, invalid_date=invalid_date):
+                with self.assertRaises(ValueError):
+                    validate_receipt({'amount_vnd': invalid_amount, 'transaction_date': invalid_date, 'direction': 'CHI'})
+
+    def test_receipt_generation_uses_alternate_model_on_503(self):
+        response = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [
+            {'text': '{"amount_vnd":2000000,"transaction_date":"2026-12-03","direction":"CHI"}'},
+        ]}}]}
+        with patch.dict('os.environ', {'GEMINI_API_KEY': 'fake-key'}), \
+             patch('server.generate_content', side_effect=[(503, {}), (200, response)]) as gemini:
+            self.assertEqual(read_receipt(red_png(), 'image/png'), (2_000_000, '2026-12-03', 'CHI'))
+        self.assertEqual([c.args[1] for c in gemini.call_args_list], ['gemini-3.5-flash', 'gemini-3.5-flash-lite'])
+
+
+if __name__ == '__main__':
+    unittest.main()
