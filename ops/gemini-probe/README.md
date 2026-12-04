@@ -1,6 +1,18 @@
-# Kiểm thử bot biên lai trên Render Oregon
+# Dịch vụ Gemini OCR & kiểm thử biên lai trên Render Oregon
 
-Service `gido-gemini-oregon-probe` chạy từ nhánh `codex/gemini-oregon-probe`, với Root Directory `ops/gemini-probe`. Cấu hình khởi động là `python server.py`. Service thử không chạy ứng dụng GIC chính, không kết nối Google Sheets hoặc cơ sở dữ liệu production.
+Service `gido-gemini-oregon-probe` chạy với Root Directory `ops/gemini-probe`. Cấu hình khởi động là `python server.py`. Service không kết nối Google Sheets hoặc cơ sở dữ liệu production.
+
+## Endpoint OCR cho backend production (`gic-logistics.onrender.com`)
+
+- `POST /ocr/receipt`: nhận JSON `{image_b64, mime_type, caption_text, trace_id}` và trả về `{ok, trace_id, model, data}` đúng schema mà `cashflow_bot_service.py` đang đọc.
+- `POST /ocr/qr-text`: nhận JSON `{text, trace_id}` để bóc tách số tiền & nội dung chuyển khoản cho luồng tạo VietQR.
+- Xác thực bắt buộc bằng header `Authorization: Bearer <OCR_SERVICE_TOKEN>` (fail-closed nếu thiếu biến môi trường `OCR_SERVICE_TOKEN`).
+- Biến môi trường cần thiết trên Oregon:
+  - `GEMINI_API_KEY`: Gemini Developer API key (miễn phí).
+  - `OCR_SERVICE_TOKEN`: chuỗi secret dùng chung với biến `OCR_SERVICE_TOKEN` trên service production Singapore.
+- Log chỉ ghi `trace_id`, `endpoint`, `status`, `error_code`, `model`, `latency_ms`.
+
+## Luồng kiểm thử bot riêng (`@gidobaocao_bot`)
 
 Trong Environment của **service thử**, giữ `GEMINI_API_KEY` và cấu hình thêm hai biến sau:
 

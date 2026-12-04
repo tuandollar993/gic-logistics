@@ -11,6 +11,14 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from ocr_service import (
+    MAX_OCR_BODY_BYTES,
+    OcrError,
+    authorize_ocr_request,
+    run_qr_text_ocr,
+    run_receipt_ocr,
+    sanitize_trace_id,
+)
 from telegram_sandbox import SandboxError, TestBot, validate_receipt
 
 
@@ -133,8 +141,13 @@ class HealthHandler(BaseHTTPRequestHandler):
         self._health(send_body=False)
 
     def do_POST(self):
+        path = self.path.split('?', 1)[0]
+        if path in ('/ocr/receipt', '/ocr/qr-text'):
+            self._handle_ocr(path)
+            return
+
         bot = self.test_bot
-        if self.path != '/telegram-test-webhook' or bot is None or not bot.active:
+        if path != '/telegram-test-webhook' or bot is None or not bot.active:
             self.send_error(404)
             return
         if not bot.authorizes(self.headers.get('X-Telegram-Bot-Api-Secret-Token', '')):
@@ -156,6 +169,73 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Length', '0')
         self.end_headers()
+
+    def _send_json(self, status_code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.send_response(status_code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_ocr(self, path):
+        started = time.monotonic()
+        trace_id = sanitize_trace_id(self.headers.get('X-Trace-Id', ''))
+        model_used = '-'
+        error_code = 'NONE'
+        http_status = 200
+        try:
+            authorize_ocr_request(self.headers)
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                raise OcrError('INVALID_REQUEST', 'Invalid Content-Length header.', 400) from None
+            if not 0 < length <= MAX_OCR_BODY_BYTES:
+                raise OcrError('PAYLOAD_TOO_LARGE', 'Request size out of allowed bounds.', 413 if length > MAX_OCR_BODY_BYTES else 400)
+            try:
+                req_json = json.loads(self.rfile.read(length))
+            except (OSError, ValueError):
+                raise OcrError('INVALID_JSON', 'Request body must be valid JSON.', 400) from None
+            if isinstance(req_json, dict) and req_json.get('trace_id'):
+                trace_id = sanitize_trace_id(req_json.get('trace_id'))
+
+            if path == '/ocr/receipt':
+                data, model_used = run_receipt_ocr(req_json)
+            else:
+                data, model_used = run_qr_text_ocr(req_json)
+
+            self._send_json(200, {
+                'ok': True,
+                'trace_id': trace_id,
+                'model': model_used,
+                'data': data,
+            })
+        except OcrError as exc:
+            http_status = exc.http_status
+            error_code = exc.error_code
+            self._send_json(http_status, {
+                'ok': False,
+                'trace_id': trace_id,
+                'error_code': error_code,
+                'error': exc.message,
+            })
+        except Exception:
+            http_status = 500
+            error_code = 'INTERNAL_ERROR'
+            self._send_json(500, {
+                'ok': False,
+                'trace_id': trace_id,
+                'error_code': error_code,
+                'error': 'Internal OCR service error.',
+            })
+        finally:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            print(
+                f'OCR_REQUEST trace_id={trace_id} endpoint={path} status={http_status} '
+                f'error_code={error_code} model={model_used} latency_ms={latency_ms}',
+                flush=True,
+            )
 
     def _health(self, send_body):
         if self.path.split('?', 1)[0] not in ('/', '/healthz'):
