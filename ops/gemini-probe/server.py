@@ -7,11 +7,13 @@ import os
 import re
 import struct
 import threading
+import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 MODEL = 'gemini-3.5-flash'
+FALLBACK_MODEL = 'gemini-3.5-flash-lite'
 HOST = 'generativelanguage.googleapis.com'
 
 
@@ -25,21 +27,16 @@ def red_png():
     return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(scanline * size)) + chunk(b'IEND', b'')
 
 
-def probe():
-    key = os.environ.get('GEMINI_API_KEY', '').strip()
-    if not key:
-        print('GEMINI_PROBE ' + json.dumps({'state': 'missing_key'}), flush=True)
-        return
-
+def call_gemini(key, model):
     image = base64.b64encode(red_png()).decode('ascii')
     payload = {'contents': [{'parts': [
         {'text': 'What is the dominant color of this image? Answer with only the English color name.'},
         {'inline_data': {'mime_type': 'image/png', 'data': image}},
     ]}], 'generationConfig': {'maxOutputTokens': 256}}
-    result = {'model': MODEL}
+    result = {'model': model}
     connection = http.client.HTTPSConnection(HOST, timeout=35)
     try:
-        connection.request('POST', f'/v1beta/models/{MODEL}:generateContent', json.dumps(payload), {
+        connection.request('POST', f'/v1beta/models/{model}:generateContent', json.dumps(payload), {
             'Content-Type': 'application/json',
             'x-goog-api-key': key,
         })
@@ -60,7 +57,22 @@ def probe():
         result['error_type'] = type(exc).__name__
     finally:
         connection.close()
-    print('GEMINI_PROBE ' + json.dumps(result), flush=True)
+    return result
+
+
+def probe():
+    key = os.environ.get('GEMINI_API_KEY', '').strip()
+    if not key:
+        print('GEMINI_PROBE ' + json.dumps({'state': 'missing_key'}), flush=True)
+        return
+
+    for attempt, model in enumerate((MODEL, MODEL, FALLBACK_MODEL), start=1):
+        result = call_gemini(key, model)
+        print('GEMINI_PROBE ' + json.dumps({'attempt': attempt, **result}), flush=True)
+        if result.get('http') not in (500, 502, 503, 504):
+            return
+        if attempt < 3:
+            time.sleep(attempt * 2)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
