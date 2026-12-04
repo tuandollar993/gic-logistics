@@ -1618,6 +1618,30 @@ class CashAdvanceBillMedia(db.Model):
         }
 
 
+class CashflowBotProcessedUpdate(db.Model):
+    __tablename__ = 'cashflow_bot_processed_updates'
+
+    update_id = db.Column(db.BigInteger, primary_key=True)
+    update_type = db.Column(db.String(32), nullable=True)
+    chat_id = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class CashflowReceiptState(db.Model):
+    __tablename__ = 'cashflow_receipt_states'
+
+    media_id = db.Column(db.String(64), primary_key=True)
+    image_sha256 = db.Column(db.String(64), nullable=False, index=True)
+    chat_id = db.Column(db.String(64), nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    payload_json = db.Column(db.Text, nullable=True)
+    sheet_name = db.Column(db.String(100), nullable=True)
+    row_index = db.Column(db.Integer, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    confirmed_at = db.Column(db.DateTime, nullable=True)
+
+
 class AuditLog(db.Model):
     __tablename__ = 'audit_logs'
 

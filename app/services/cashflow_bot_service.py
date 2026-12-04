@@ -3,12 +3,24 @@ import re
 import json
 import time
 import html
+import uuid
+import hashlib
+import threading
+import urllib.parse
 import requests
 import unicodedata
 from datetime import datetime
+from flask import has_app_context
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import CashAdvanceMonthly, CashAdvanceTransaction, CashAdvanceBillMedia
+from app.models import (
+    CashAdvanceMonthly,
+    CashAdvanceTransaction,
+    CashAdvanceBillMedia,
+    CashflowBotProcessedUpdate,
+    CashflowReceiptState,
+)
 from app.services.advance_service import (
     GIDO_SPREADSHEET_ID,
     get_google_access_token,
@@ -39,6 +51,47 @@ def get_gemini_api_key():
         except Exception:
             pass
     return key
+
+
+def get_ocr_service_url():
+    url = os.environ.get('OCR_SERVICE_URL')
+    if not url:
+        try:
+            from flask import current_app
+            url = current_app.config.get('OCR_SERVICE_URL', '')
+        except Exception:
+            pass
+    return (url or '').strip()
+
+
+def get_ocr_service_token():
+    tok = os.environ.get('OCR_SERVICE_TOKEN')
+    if not tok:
+        try:
+            from flask import current_app
+            tok = current_app.config.get('OCR_SERVICE_TOKEN', '')
+        except Exception:
+            pass
+    return (tok or '').strip()
+
+
+def get_ocr_service_timeout():
+    raw = os.environ.get('OCR_SERVICE_TIMEOUT')
+    if not raw:
+        try:
+            from flask import current_app
+            raw = current_app.config.get('OCR_SERVICE_TIMEOUT', 35)
+        except Exception:
+            raw = 35
+    try:
+        val = int(raw)
+        return max(5, min(val, 55))
+    except Exception:
+        return 35
+
+
+class OcrClientError(RuntimeError):
+    """Sanitized OCR client error safe to surface in logs and Telegram replies."""
 
 ALLOWED_CHAT_IDS = [
     cid.strip() for cid in (os.environ.get('ALLOWED_CHAT_IDS') or os.environ.get('ALLOWED_CHAT_ID', '')).split(',')
@@ -88,6 +141,21 @@ def are_chats_matching(c1, c2):
 
 # Cache lưu trữ các giao dịch đang chờ bấm nút Xác nhận
 _pending_confirmations = {}
+_state_lock = threading.Lock()
+_in_flight_confirms = set()
+
+
+def _is_prod_runtime():
+    return (
+        os.getenv('FLASK_ENV') == 'production'
+        or os.getenv('ENVIRONMENT') == 'production'
+        or bool(os.getenv('RENDER'))
+    )
+
+
+def _generate_short_id():
+    return f"gido_{hex(int(time.time() * 1000))[2:]}_{uuid.uuid4().hex[:6]}"
+
 
 def _save_pending_tx(confirm_id, pending_data):
     _pending_confirmations[confirm_id] = pending_data
@@ -99,7 +167,30 @@ def _save_pending_tx(confirm_id, pending_data):
     except Exception:
         pass
 
+
+def _is_tx_already_finalized(confirm_id):
+    if not has_app_context():
+        return False
+    try:
+        existing_tx = CashAdvanceTransaction.query.filter_by(
+            external_id=confirm_id, is_deleted=False
+        ).first()
+        if existing_tx:
+            return True
+        state = db.session.get(CashflowReceiptState, confirm_id)
+        if state and state.status in ('recorded', 'cancelled', 'failed', 'processing'):
+            return True
+        media = db.session.get(CashAdvanceBillMedia, confirm_id)
+        if media and media.transaction_id:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _get_pending_tx(confirm_id):
+    if _is_tx_already_finalized(confirm_id):
+        return None
     if confirm_id in _pending_confirmations:
         return _pending_confirmations[confirm_id]
     try:
@@ -112,23 +203,34 @@ def _get_pending_tx(confirm_id):
                 return data
     except Exception:
         pass
-    # Phục hồi từ Supabase / PostgreSQL nếu server vừa restart
-    try:
-        media = db.session.get(CashAdvanceBillMedia, confirm_id)
-        if media and media.data_base64:
-            ai_data = extract_receipt_with_gemini(media.data_base64, media.mime_type)
-            render_host = os.environ.get('RENDER_EXTERNAL_URL') or 'https://gic-logistics.onrender.com'
-            rec = {
-                'data': ai_data,
-                'media_id': confirm_id,
-                'public_url': f"{render_host.rstrip('/')}/advances/bill/{confirm_id}",
-                'chat_id': None
-            }
-            _pending_confirmations[confirm_id] = rec
-            return rec
-    except Exception as rec_err:
-        print(f"[CashflowBot] Auto-recovery error: {rec_err}")
+    if has_app_context():
+        try:
+            state = db.session.get(CashflowReceiptState, confirm_id)
+            if state and state.status == 'pending' and state.payload_json:
+                data = json.loads(state.payload_json)
+                _pending_confirmations[confirm_id] = data
+                return data
+        except Exception:
+            pass
+    # Phục hồi từ Supabase / PostgreSQL nếu server vừa restart (chỉ khi chưa ghi sổ/chưa hủy)
+    if has_app_context():
+        try:
+            media = db.session.get(CashAdvanceBillMedia, confirm_id)
+            if media and media.data_base64 and not media.transaction_id:
+                ai_data = extract_receipt_with_gemini(media.data_base64, media.mime_type)
+                render_host = os.environ.get('RENDER_EXTERNAL_URL') or 'https://gic-logistics.onrender.com'
+                rec = {
+                    'data': ai_data,
+                    'media_id': confirm_id,
+                    'public_url': f"{render_host.rstrip('/')}/advances/bill/{confirm_id}",
+                    'chat_id': None
+                }
+                _pending_confirmations[confirm_id] = rec
+                return rec
+        except Exception as rec_err:
+            print(f"[CashflowBot] Auto-recovery error: {rec_err}")
     return None
+
 
 def _pop_pending_tx(confirm_id):
     _pending_confirmations.pop(confirm_id, None)
@@ -139,6 +241,175 @@ def _pop_pending_tx(confirm_id):
             os.remove(tmp_path)
     except Exception:
         pass
+
+
+def _claim_telegram_update(update):
+    """Return True if update should be processed, False if update_id was already seen."""
+    update_id = update.get('update_id')
+    if update_id is None or isinstance(update_id, bool) or not isinstance(update_id, int):
+        return True
+    if not has_app_context():
+        return True
+
+    update_type = 'callback_query' if 'callback_query' in update else ('message' if 'message' in update else 'other')
+    chat_id = None
+    if 'message' in update and isinstance(update['message'], dict):
+        chat_id = str((update['message'].get('chat') or {}).get('id') or '')
+    elif 'callback_query' in update and isinstance(update['callback_query'], dict):
+        cb_msg = update['callback_query'].get('message') or {}
+        chat_id = str((cb_msg.get('chat') or {}).get('id') or '')
+
+    try:
+        row = CashflowBotProcessedUpdate(
+            update_id=update_id,
+            update_type=update_type,
+            chat_id=chat_id or None,
+        )
+        db.session.add(row)
+        db.session.commit()
+        return True
+    except IntegrityError:
+        db.session.rollback()
+        print(f"[CashflowBot] Duplicate update_id={update_id} skipped", flush=True)
+        return False
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[CashflowBot] Update dedup check skipped: {type(exc).__name__}", flush=True)
+        return True
+
+
+def _find_receipt_state_by_sha256(image_sha256, chat_id):
+    if not image_sha256 or not has_app_context():
+        return None
+    try:
+        rows = (
+            CashflowReceiptState.query
+            .filter_by(image_sha256=image_sha256)
+            .order_by(CashflowReceiptState.created_at.desc())
+            .all()
+        )
+        for row in rows:
+            if row.status in ('recorded', 'processing', 'pending') and are_chats_matching(row.chat_id, chat_id):
+                return row
+    except Exception as exc:
+        print(f"[CashflowBot] Receipt dedup lookup error: {type(exc).__name__}", flush=True)
+    return None
+
+
+def _save_receipt_state_pending(media_id, image_sha256, chat_id, pending_data):
+    if not has_app_context():
+        return
+    try:
+        payload_str = json.dumps(pending_data, ensure_ascii=False)
+        existing = db.session.get(CashflowReceiptState, media_id)
+        if existing:
+            existing.image_sha256 = image_sha256
+            existing.chat_id = str(chat_id)
+            existing.status = 'pending'
+            existing.payload_json = payload_str
+        else:
+            db.session.add(CashflowReceiptState(
+                media_id=media_id,
+                image_sha256=image_sha256,
+                chat_id=str(chat_id),
+                status='pending',
+                payload_json=payload_str,
+            ))
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[CashflowBot] Save receipt state error: {type(exc).__name__}", flush=True)
+
+
+def _finalize_receipt_state(confirm_id, status, sheet_name=None, row_index=None):
+    if not has_app_context():
+        return
+    try:
+        row = db.session.get(CashflowReceiptState, confirm_id)
+        if row:
+            row.status = status
+            if sheet_name is not None:
+                row.sheet_name = str(sheet_name)
+            if row_index is not None:
+                row.row_index = int(row_index)
+            if status == 'recorded':
+                row.confirmed_at = datetime.utcnow()
+            db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        print(f"[CashflowBot] Finalize receipt state error: {type(exc).__name__}", flush=True)
+
+
+def _claim_confirm_tx(confirm_id, chat_id):
+    """
+    Atomically claim a pending confirmation for execution.
+    Returns (outcome, pending_dict):
+      outcome in {'claimed', 'already_recorded', 'processing', 'expired', 'forbidden'}
+    """
+    with _state_lock:
+        if confirm_id in _in_flight_confirms:
+            return 'processing', None
+        _in_flight_confirms.add(confirm_id)
+
+    claimed_ok = False
+    try:
+        if has_app_context():
+            existing_tx = CashAdvanceTransaction.query.filter_by(
+                external_id=confirm_id, is_deleted=False
+            ).first()
+            if existing_tx:
+                _finalize_receipt_state(confirm_id, 'recorded', row_index=existing_tx.row_index)
+                _pop_pending_tx(confirm_id)
+                return 'already_recorded', None
+
+            state = db.session.get(CashflowReceiptState, confirm_id)
+            if state:
+                if state.chat_id and not are_chats_matching(state.chat_id, chat_id):
+                    return 'forbidden', None
+                updated = (
+                    CashflowReceiptState.query
+                    .filter_by(media_id=confirm_id, status='pending')
+                    .update({'status': 'processing', 'updated_at': datetime.utcnow()}, synchronize_session=False)
+                )
+                db.session.commit()
+                if updated == 0:
+                    db.session.refresh(state)
+                    if state.status == 'recorded':
+                        _pop_pending_tx(confirm_id)
+                        return 'already_recorded', None
+                    if state.status == 'processing':
+                        return 'processing', None
+                    _pop_pending_tx(confirm_id)
+                    return 'expired', None
+
+                pending = _pending_confirmations.get(confirm_id)
+                if not pending and state.payload_json:
+                    try:
+                        pending = json.loads(state.payload_json)
+                    except Exception:
+                        pending = None
+                if not pending:
+                    _finalize_receipt_state(confirm_id, 'expired')
+                    return 'expired', None
+                claimed_ok = True
+                return 'claimed', pending
+
+        pending = _get_pending_tx(confirm_id)
+        if not pending:
+            return 'expired', None
+        if pending.get('chat_id') and not are_chats_matching(pending.get('chat_id'), chat_id):
+            return 'forbidden', None
+        claimed_ok = True
+        return 'claimed', pending
+    finally:
+        if not claimed_ok:
+            with _state_lock:
+                _in_flight_confirms.discard(confirm_id)
+
+
+def _release_in_flight_confirm(confirm_id):
+    with _state_lock:
+        _in_flight_confirms.discard(confirm_id)
 
 def normalize_string(text):
     if not text:
@@ -321,9 +592,107 @@ def generate_vietqr_png(bank_bin, account_no, account_name, amount, add_info):
     return base64.b64decode(b64_part), payload['addInfo']
 
 
+def _resolve_ocr_endpoint(endpoint_path):
+    raw_url = get_ocr_service_url()
+    if not raw_url:
+        return None
+    parsed = urllib.parse.urlparse(raw_url)
+    hostname = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https':
+        is_local = parsed.scheme == 'http' and hostname in ('127.0.0.1', 'localhost')
+        if not is_local or _is_prod_runtime():
+            raise OcrClientError("Cấu hình OCR_SERVICE_URL phải dùng HTTPS hợp lệ.")
+
+    base_path = parsed.path.rstrip('/')
+    for known_suffix in ('/ocr/receipt', '/ocr/qr-text'):
+        if base_path.endswith(known_suffix):
+            base_path = base_path[:-len(known_suffix)]
+            break
+    target_path = f"{base_path}{endpoint_path}"
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, target_path, '', '', ''))
+
+
+def _call_oregon_ocr(endpoint_path, payload, trace_id=None):
+    target_url = _resolve_ocr_endpoint(endpoint_path)
+    if not target_url:
+        return None
+    token = get_ocr_service_token()
+    if not token:
+        raise OcrClientError("OCR_SERVICE_TOKEN chưa được cấu hình trên máy chủ.")
+
+    trace_id = trace_id or f"cf-{uuid.uuid4().hex[:12]}"
+    timeout = get_ocr_service_timeout()
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'X-Trace-Id': trace_id,
+    }
+    body_payload = dict(payload)
+    body_payload['trace_id'] = trace_id
+
+    try:
+        resp = requests.post(
+            target_url,
+            json=body_payload,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+    except requests.Timeout:
+        print(f"[CashflowBot] OCR_CLIENT trace_id={trace_id} endpoint={endpoint_path} status=timeout error_code=CLIENT_TIMEOUT", flush=True)
+        raise OcrClientError(f"Hết thời gian chờ đọc biên lai từ OCR Oregon (mã theo dõi: {trace_id}). Vui lòng thử lại sau.")
+    except requests.RequestException:
+        print(f"[CashflowBot] OCR_CLIENT trace_id={trace_id} endpoint={endpoint_path} status=conn_error error_code=CONNECTION_ERROR", flush=True)
+        raise OcrClientError(f"Không thể kết nối dịch vụ OCR Oregon (mã theo dõi: {trace_id}). Vui lòng thử lại sau.")
+
+    try:
+        res_json = resp.json()
+    except Exception:
+        res_json = {}
+
+    error_code = str(res_json.get('error_code') or ('NONE' if resp.status_code == 200 else f'HTTP_{resp.status_code}'))
+    print(f"[CashflowBot] OCR_CLIENT trace_id={trace_id} endpoint={endpoint_path} status={resp.status_code} error_code={error_code}", flush=True)
+
+    if resp.status_code == 200 and isinstance(res_json, dict) and res_json.get('ok') is True and isinstance(res_json.get('data'), dict):
+        return res_json['data']
+
+    if resp.status_code in (401, 403, 503):
+        raise OcrClientError(f"Dịch vụ OCR từ chối hoặc chưa sẵn sàng ({error_code}, mã theo dõi: {trace_id}).")
+    if resp.status_code == 422:
+        raise OcrClientError(f"Ảnh chưa đủ rõ hoặc không phải biên lai/QR hợp lệ (mã theo dõi: {trace_id}).")
+    if resp.status_code == 504:
+        raise OcrClientError(f"Hết thời gian chờ AI đọc ảnh trên Oregon (mã theo dõi: {trace_id}). Vui lòng thử lại sau.")
+    raise OcrClientError(f"Dịch vụ OCR gặp lỗi ({error_code}, mã theo dõi: {trace_id}). Vui lòng thử lại sau.")
+
+
+def _validate_ocr_receipt_data(data):
+    if not isinstance(data, dict):
+        raise OcrClientError("Kết quả OCR không hợp lệ.")
+    if data.get('is_qr_request'):
+        return data
+    loai = str(data.get('loai') or '').strip().upper()
+    so_tien = data.get('so_tien')
+    valid_amount = (
+        not isinstance(so_tien, bool)
+        and isinstance(so_tien, (int, float))
+        and so_tien > 0
+    )
+    if loai not in ('THU', 'CHI') or not valid_amount:
+        raise OcrClientError("Ảnh chưa đủ rõ để xác định loại giao dịch THU/CHI và số tiền hợp lệ.")
+    data['loai'] = loai
+    return data
+
+
 def parse_qr_text_with_gemini(request_text):
+    if not request_text:
+        return None
+    if get_ocr_service_url():
+        try:
+            return _call_oregon_ocr('/ocr/qr-text', {'text': request_text})
+        except OcrClientError:
+            return None
+
     api_key = get_gemini_api_key()
-    if not api_key or not request_text:
+    if not api_key:
         return None
     prompt = f"""
 Phân tích tin nhắn xin ứng/thanh toán tiền của nhân viên GIDO Logistics sau đây:
@@ -334,7 +703,7 @@ Trả về CHUẨN JSON:
   "add_info": "<nội dung chuyển khoản tiếng Việt KHÔNG DẤU, ngắn gọn tối đa 50 ký tự, bắt đầu bằng 'gido ', ví dụ: 'gido ung chi phi lam hang Tan Thanh Dong Nai'>"
 }}
 """
-    for model in ['gemini-2.5-flash', 'gemini-2.0-flash']:
+    for model in ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash']:
         try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
             r = requests.post(
@@ -343,7 +712,8 @@ Trả về CHUẨN JSON:
                 timeout=15
             )
             if r.status_code == 200:
-                txt = r.json()['candidates'][0]['content']['parts'][0]['text'].strip()
+                parts = r.json()['candidates'][0]['content']['parts']
+                txt = ''.join(p.get('text', '') for p in parts if not p.get('thought')).strip()
                 txt = re.sub(r'^```json\s*', '', txt)
                 txt = re.sub(r'\s*```$', '', txt)
                 return json.loads(txt)
@@ -406,7 +776,15 @@ def get_monthly_sheet_name(date_text=None, now=None):
     return f"Tháng {month:02d}-{year}", month, year
 
 def extract_receipt_with_gemini(image_b64, mime_type='image/jpeg', caption_text=''):
-    """Gọi Gemini Flash để bóc tách thông tin biên lai chuyển khoản hoặc yêu cầu tạo VietQR"""
+    """Gọi dịch vụ OCR Oregon (nếu cấu hình) hoặc Gemini Flash để bóc tách biên lai / yêu cầu VietQR"""
+    if get_ocr_service_url():
+        oregon_data = _call_oregon_ocr('/ocr/receipt', {
+            'image_b64': image_b64,
+            'mime_type': mime_type,
+            'caption_text': caption_text or '',
+        })
+        return _validate_ocr_receipt_data(oregon_data)
+
     extra_caption = f'\nTin nhắn / caption đi kèm ảnh:\n"""{caption_text}"""\n' if caption_text else ''
     prompt = f"""
 Bạn là Kế toán AI của GIDO Logistics. Phân tích hình ảnh này (và tin nhắn đi kèm nếu có).{extra_caption}
@@ -443,7 +821,7 @@ Lưu ý RẤT QUAN TRỌNG:
     if not api_key:
         raise Exception("GEMINI_API_KEY chưa được cấu hình")
 
-    models_to_try = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
+    models_to_try = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest']
     last_err = None
 
     payload = {
@@ -465,15 +843,16 @@ Lưu ý RẤT QUAN TRỌNG:
         try:
             resp = requests.post(url, json=payload, timeout=25)
             if resp.status_code == 200:
-                raw_text = resp.json()['candidates'][0]['content']['parts'][0]['text']
+                parts = resp.json()['candidates'][0]['content']['parts']
+                raw_text = ''.join(p.get('text', '') for p in parts if not p.get('thought'))
                 cleaned = raw_text.replace('```json', '').replace('```', '').strip()
-                return json.loads(cleaned)
+                return _validate_ocr_receipt_data(json.loads(cleaned))
             else:
-                last_err = f"{resp.status_code} - {resp.text}"
+                last_err = f"HTTP {resp.status_code}"
                 print(f"[CashflowBot] Model {model} failed: {last_err}, trying next...")
         except Exception as e:
-            last_err = str(e)
-            print(f"[CashflowBot] Model {model} error: {e}, trying next...")
+            last_err = type(e).__name__
+            print(f"[CashflowBot] Model {model} error: {last_err}, trying next...")
 
     raise Exception(f"Gemini API lỗi trên tất cả các models: {last_err}")
 
@@ -787,15 +1166,45 @@ def append_transaction_to_luong_sheet(token, data, public_img_url, date_str):
     update_url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/Lương!A{row_a1}:K{row_a1}?valueInputOption=USER_ENTERED"
     requests.put(update_url, json={'values': [row_data]}, headers={'Authorization': f'Bearer {token}'}, timeout=10)
 
+def _build_receipt_preview(ai_data, confirm_id):
+    date_label = html.escape(str(ai_data.get('ngay_giao_dich') or 'Hôm nay'))
+    so_tien_label = format_money_vn(ai_data.get('so_tien', 0))
+    loai_label = html.escape(str(ai_data.get('loai') or 'CHI'))
+    nguoi_label = html.escape(str(ai_data.get('nguoi_giao_dich') or 'Không rõ'))
+    category_label = html.escape(str(ai_data.get('nhan_vien') or ai_data.get('nguon_thu') or 'Chi phí ngoài'))
+    noi_dung_label = html.escape(str(ai_data.get('noi_dung') or ''))
+
+    summary_text = (
+        f"🔍 <b>AI đã đọc biên lai:</b>\n\n"
+        f"📅 <b>Ngày:</b> {date_label}\n"
+        f"💳 <b>Loại:</b> {loai_label}\n"
+        f"💰 <b>Số tiền:</b> {so_tien_label} VNĐ\n"
+        f"👤 <b>Giao dịch:</b> {nguoi_label}\n"
+        f"🕵️ <b>Phân loại:</b> {category_label}\n"
+        f"📝 <b>Nội dung:</b> {noi_dung_label}\n\n"
+        f"👇 <i>Xác nhận ghi vào Sổ quỹ & Google Sheet?</i>"
+    )
+    reply_markup = {
+        'inline_keyboard': [
+            [{'text': '✅ Xác nhận ghi sổ', 'callback_data': f'confirmtx_{confirm_id}'}],
+            [{'text': '❌ Hủy bỏ', 'callback_data': f'canceltx_{confirm_id}'}]
+        ]
+    }
+    return summary_text, reply_markup
+
+
 def handle_telegram_update(update):
     """
     Xử lý webhook update gửi tới từ Telegram:
     - Nhận diện tin nhắn gửi ảnh/file biên lai
-    - Phân tích bằng Gemini AI
-    - Xử lý các callback nút bấm xác nhận/hủy bỏ
+    - Phân tích bằng Gemini AI / Oregon OCR
+    - Xử lý các callback nút bấm xác nhận/hủy bỏ với chống trùng lặp
     """
     if not update:
         return {'ok': True}
+
+    if not _claim_telegram_update(update):
+        return {'ok': True, 'duplicate_update': True}
 
     # 1. Xử lý Callback Query (khi người dùng bấm nút Xác nhận / Hủy)
     if 'callback_query' in update:
@@ -807,7 +1216,7 @@ def handle_telegram_update(update):
 
         # Kiểm tra danh sách chat được phép
         allowed_chats = get_allowed_chat_ids()
-        is_prod = os.getenv('FLASK_ENV') == 'production' or os.getenv('ENVIRONMENT') == 'production' or bool(os.getenv('RENDER'))
+        is_prod = _is_prod_runtime()
         if is_prod and not allowed_chats:
             answer_callback_query(cq_id, "Lỗi bảo mật: ALLOWED_CHAT_IDS chưa được cấu hình.")
             return {'ok': True}
@@ -815,25 +1224,35 @@ def handle_telegram_update(update):
             answer_callback_query(cq_id, "Bạn không có quyền thực hiện thao tác này.")
             return {'ok': True}
 
-        answer_callback_query(cq_id)
-        edit_message_reply_markup(chat_id, msg_id)
-
         if cb_data.startswith('confirmtx_'):
             confirm_id = cb_data.split('confirmtx_')[1]
-            pending = _get_pending_tx(confirm_id)
-            if not pending:
+            outcome, pending = _claim_confirm_tx(confirm_id, chat_id)
+
+            if outcome == 'forbidden':
+                answer_callback_query(cq_id, "Bạn không có quyền xác nhận giao dịch này.")
+                send_telegram_message(chat_id, "❌ Lỗi bảo mật: Bạn không có quyền xác nhận giao dịch khởi tạo từ cuộc trò chuyện khác.")
+                return {'ok': True}
+            if outcome == 'already_recorded':
+                answer_callback_query(cq_id, "Biên lai này đã được ghi sổ trước đó.")
+                edit_message_reply_markup(chat_id, msg_id)
+                send_telegram_message(chat_id, "ℹ️ Giao dịch này đã được ghi vào Sổ quỹ trước đó. Không tạo dòng mới.")
+                return {'ok': True, 'duplicate_confirm': True}
+            if outcome == 'processing':
+                answer_callback_query(cq_id, "Giao dịch đang được ghi sổ, vui lòng đợi.")
+                return {'ok': True, 'duplicate_confirm': True}
+            if outcome != 'claimed' or not pending:
+                answer_callback_query(cq_id, "Phiên xác nhận đã hết hạn hoặc đã hủy.")
+                edit_message_reply_markup(chat_id, msg_id)
                 send_telegram_message(chat_id, "⏳ Phiên xác nhận đã hết hạn hoặc dữ liệu chưa sẵn sàng. Vui lòng gửi lại ảnh hóa đơn.")
                 return {'ok': True}
 
-            # Xác thực người bấm nút phải thuộc cùng chat_id khởi tạo giao dịch
-            if pending.get('chat_id') and not are_chats_matching(pending.get('chat_id'), chat_id):
-                send_telegram_message(chat_id, "❌ Lỗi bảo mật: Bạn không có quyền xác nhận giao dịch khởi tạo từ cuộc trò chuyện khác.")
-                return {'ok': True}
-
+            answer_callback_query(cq_id)
+            edit_message_reply_markup(chat_id, msg_id)
             load_msg = send_telegram_message(chat_id, "⏳ Đang lưu ảnh lên Supabase và ghi vào Sổ quỹ...")
             try:
                 # Ghi vào Google Sheet
                 sheet_name, row_a1, month, year = append_transaction_to_sheet(pending['data'], pending['public_url'])
+                _finalize_receipt_state(confirm_id, 'recorded', sheet_name=sheet_name, row_index=row_a1)
 
                 # Tự động đồng bộ tháng vừa cập nhật vào cơ sở dữ liệu Supabase của Render
                 try:
@@ -861,9 +1280,11 @@ def handle_telegram_update(update):
                 )
                 send_telegram_message(chat_id, text_ok)
             except Exception as e:
+                _finalize_receipt_state(confirm_id, 'failed')
                 send_telegram_message(chat_id, f"❌ Lỗi ghi sổ: {html.escape(str(e))}")
             finally:
                 _pop_pending_tx(confirm_id)
+                _release_in_flight_confirm(confirm_id)
                 if load_msg and 'result' in load_msg:
                     delete_telegram_message(chat_id, load_msg['result']['message_id'])
 
@@ -871,10 +1292,16 @@ def handle_telegram_update(update):
             confirm_id = cb_data.split('canceltx_')[1]
             pending = _get_pending_tx(confirm_id)
             if pending and pending.get('chat_id') and not are_chats_matching(pending.get('chat_id'), chat_id):
+                answer_callback_query(cq_id, "Bạn không có quyền hủy giao dịch này.")
                 send_telegram_message(chat_id, "❌ Lỗi bảo mật: Bạn không có quyền hủy giao dịch từ cuộc trò chuyện khác.")
                 return {'ok': True}
+            answer_callback_query(cq_id)
+            edit_message_reply_markup(chat_id, msg_id)
+            _finalize_receipt_state(confirm_id, 'cancelled')
             _pop_pending_tx(confirm_id)
             send_telegram_message(chat_id, "🚫 Đã hủy. Giao dịch KHÔNG được ghi vào Sổ quỹ.")
+        else:
+            answer_callback_query(cq_id)
 
         return {'ok': True}
 
@@ -975,10 +1402,36 @@ def handle_telegram_update(update):
                     raise Exception("Không thể tải file nhị phân từ Telegram.")
 
                 image_bytes = dl_res.content
+                image_sha256 = hashlib.sha256(image_bytes).hexdigest()
+
+                existing_state = _find_receipt_state_by_sha256(image_sha256, chat_id)
+                if existing_state:
+                    if existing_state.status == 'recorded':
+                        sheet_info = f" ({html.escape(str(existing_state.sheet_name or ''))}, dòng {existing_state.row_index or '?'})" if existing_state.sheet_name else ''
+                        send_telegram_message(
+                            chat_id,
+                            f"⚠️ Biên lai này đã được ghi vào Sổ quỹ trước đó{sheet_info}. Không tạo dòng mới.",
+                            reply_to_message_id=msg_id,
+                        )
+                        return {'ok': True, 'duplicate_receipt': True}
+                    if existing_state.status == 'processing':
+                        send_telegram_message(
+                            chat_id,
+                            "⏳ Biên lai này đang được ghi sổ, vui lòng đợi trong giây lát.",
+                            reply_to_message_id=msg_id,
+                        )
+                        return {'ok': True, 'duplicate_receipt': True}
+                    if existing_state.status == 'pending' and existing_state.payload_json:
+                        pending_payload = json.loads(existing_state.payload_json)
+                        _save_pending_tx(existing_state.media_id, pending_payload)
+                        summary_text, reply_markup = _build_receipt_preview(pending_payload['data'], existing_state.media_id)
+                        send_telegram_message(chat_id, summary_text, reply_markup=reply_markup, reply_to_message_id=msg_id)
+                        return {'ok': True, 'duplicate_receipt': True}
+
                 import base64
                 image_b64 = base64.b64encode(image_bytes).decode('utf-8')
 
-                # 2. Phân tích với Gemini AI
+                # 2. Phân tích với Gemini AI / Oregon OCR
                 if effective_caption:
                     ai_data = extract_receipt_with_gemini(image_b64, mime_type, effective_caption)
                 else:
@@ -1033,7 +1486,7 @@ def handle_telegram_update(update):
                     return {'ok': True}
 
                 # 3. Tạo mã định danh và lưu trữ ảnh ngay lập tức vào Supabase / PostgreSQL
-                short_id = 'gido_' + hex(int(time.time() * 1000))[2:]
+                short_id = _generate_short_id()
                 media = save_bill_media(short_id, image_bytes, file_name, mime_type, file_id)
 
                 # Ghi dự phòng mã file và telegram file_id vào Google Sheet tab FileDB
@@ -1055,38 +1508,16 @@ def handle_telegram_update(update):
                 internal_bill_url = f"{render_host.rstrip('/')}/advances/bill/{short_id}"
 
                 confirm_id = short_id
-                _save_pending_tx(confirm_id, {
+                pending_payload = {
                     'data': ai_data,
                     'media_id': short_id,
                     'public_url': internal_bill_url,
                     'chat_id': chat_id
-                })
-
-                date_label = html.escape(str(ai_data.get('ngay_giao_dich') or 'Hôm nay'))
-                so_tien_label = format_money_vn(ai_data.get('so_tien', 0))
-                loai_label = html.escape(str(ai_data.get('loai') or 'CHI'))
-                nguoi_label = html.escape(str(ai_data.get('nguoi_giao_dich') or 'Không rõ'))
-                category_label = html.escape(str(ai_data.get('nhan_vien') or ai_data.get('nguon_thu') or 'Chi phí ngoài'))
-                noi_dung_label = html.escape(str(ai_data.get('noi_dung') or ''))
-
-                summary_text = (
-                    f"🔍 <b>AI đã đọc biên lai:</b>\n\n"
-                    f"📅 <b>Ngày:</b> {date_label}\n"
-                    f"💳 <b>Loại:</b> {loai_label}\n"
-                    f"💰 <b>Số tiền:</b> {so_tien_label} VNĐ\n"
-                    f"👤 <b>Giao dịch:</b> {nguoi_label}\n"
-                    f"🕵️ <b>Phân loại:</b> {category_label}\n"
-                    f"📝 <b>Nội dung:</b> {noi_dung_label}\n\n"
-                    f"👇 <i>Xác nhận ghi vào Sổ quỹ & Google Sheet?</i>"
-                )
-
-                reply_markup = {
-                    'inline_keyboard': [
-                        [{'text': '✅ Xác nhận ghi sổ', 'callback_data': f'confirmtx_{confirm_id}'}],
-                        [{'text': '❌ Hủy bỏ', 'callback_data': f'canceltx_{confirm_id}'}]
-                    ]
                 }
+                _save_pending_tx(confirm_id, pending_payload)
+                _save_receipt_state_pending(short_id, image_sha256, chat_id, pending_payload)
 
+                summary_text, reply_markup = _build_receipt_preview(ai_data, confirm_id)
                 send_telegram_message(chat_id, summary_text, reply_markup=reply_markup, reply_to_message_id=msg_id)
 
             except Exception as err:
