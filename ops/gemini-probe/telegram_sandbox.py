@@ -25,6 +25,15 @@ class SandboxError(RuntimeError):
     """Public-safe error for the test bot."""
 
 
+def _receipt_text(value, max_length):
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(value.split())
+    if len(text) > max_length or not text.isprintable():
+        return ''
+    return text
+
+
 def validate_receipt(data):
     if not isinstance(data, dict):
         raise ValueError('not a receipt object')
@@ -35,31 +44,47 @@ def validate_receipt(data):
         raise ValueError('invalid amount or direction')
     if not isinstance(day, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
         raise ValueError('invalid date format')
-    return amount, date.fromisoformat(day).isoformat(), direction
+    recipient_name = _receipt_text(data.get('recipient_name'), max_length=160)
+    transfer_note = _receipt_text(data.get('transfer_note'), max_length=1000)
+    return amount, date.fromisoformat(day).isoformat(), direction, recipient_name, transfer_note
 
 
 class TestLedger:
     def __init__(self, path):
         self.path = path
         with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
             conn.execute('''CREATE TABLE IF NOT EXISTS trial_receipts (
                 id INTEGER PRIMARY KEY,
                 fingerprint TEXT NOT NULL UNIQUE,
                 amount INTEGER NOT NULL,
                 transaction_date TEXT NOT NULL,
                 direction TEXT NOT NULL,
-                confirmed_at TEXT
+                confirmed_at TEXT,
+                recipient_name TEXT,
+                transfer_note TEXT
             )''')
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(trial_receipts)')}
+            for column in ('recipient_name', 'transfer_note'):
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE trial_receipts ADD COLUMN {column} TEXT')
 
     def find(self, fingerprint):
         with closing(sqlite3.connect(self.path)) as conn:
-            return conn.execute('SELECT id, amount, transaction_date, direction, confirmed_at '
-                                'FROM trial_receipts WHERE fingerprint = ?', (fingerprint,)).fetchone()
+            conn.row_factory = sqlite3.Row
+            return conn.execute('''SELECT id, amount, transaction_date, direction, confirmed_at,
+                                          recipient_name, transfer_note
+                                   FROM trial_receipts WHERE fingerprint = ?''', (fingerprint,)).fetchone()
 
     def add_pending(self, fingerprint, receipt):
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.execute('INSERT OR IGNORE INTO trial_receipts (fingerprint, amount, transaction_date, direction) '
-                         'VALUES (?, ?, ?, ?)', (fingerprint, *receipt))
+            conn.execute('''INSERT INTO trial_receipts
+                                (fingerprint, amount, transaction_date, direction, recipient_name, transfer_note)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(fingerprint) DO UPDATE SET
+                                recipient_name = excluded.recipient_name, transfer_note = excluded.transfer_note
+                            WHERE confirmed_at IS NULL AND recipient_name IS NULL AND transfer_note IS NULL''',
+                         (fingerprint, *receipt))
         return self.find(fingerprint)
 
     def confirm(self, receipt_id):
@@ -205,19 +230,26 @@ class TestBot:
             mime = _photo_mime(image)
             fingerprint = hashlib.sha256(image).hexdigest()
             row = self.ledger.find(fingerprint)
-            if row is None:
+            legacy_preview = row is not None and (
+                row['confirmed_at'] is None and row['recipient_name'] is None and row['transfer_note'] is None
+            )
+            if row is None or legacy_preview:
                 row = self.ledger.add_pending(fingerprint, self.read_receipt(image, mime))
         except SandboxError as exc:
             self.send(str(exc))
             return
-        receipt_id, amount, transaction_date, direction, confirmed = row
+        receipt_id, amount, transaction_date, direction, confirmed, recipient_name, transfer_note = row
         if confirmed:
             self.send(f'Ảnh này đã ghi sổ thử ở dòng #{receipt_id}. Không tạo dòng mới.')
             print('GIDO_TELEGRAM_TEST duplicate=1', flush=True)
             return
         amount_label = f'{amount:,}'.replace(',', '.')
+        recipient_name = recipient_name or 'Không đọc được'
+        transfer_note = transfer_note or 'Không đọc được'
         self.send(f'BIÊN LAI THỬ #{receipt_id}\n{direction} {amount_label} đ\nNgày {transaction_date}\n'
-                  'Đối chiếu số tiền và ngày trước khi xác nhận.',
+                  f'Người nhận: {recipient_name}\nNội dung chuyển khoản: {transfer_note}\n'
+                  'Đối chiếu thông tin trước khi xác nhận.',
+                  link_preview_options={'is_disabled': True},
                   reply_markup={'inline_keyboard': [[
                       {'text': 'Xác nhận ghi sổ thử', 'callback_data': f'confirm-test:{receipt_id}'}
                   ]]})

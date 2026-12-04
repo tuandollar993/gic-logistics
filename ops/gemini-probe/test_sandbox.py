@@ -1,5 +1,8 @@
+import hashlib
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -12,7 +15,7 @@ class TelegramSandboxTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.ledger = TestLedger(Path(temporary.name) / 'ledger.sqlite3')
-        self.parser = Mock(return_value=(2_000_000, '2026-12-03', 'CHI'))
+        self.parser = Mock(return_value=(2_000_000, '2026-12-03', 'CHI', 'NGUYEN VAN MAU', 'Thanh toán mẫu'))
         self.bot = TestBot('99999:fake-fixture-not-a-real-token', 12345,
                            'https://gido-gemini-oregon-probe.onrender.com/telegram-test-webhook', self.parser, self.ledger)
         self.bot.api = Mock(return_value={'file_path': 'photos/file_1.png'})
@@ -25,6 +28,8 @@ class TelegramSandboxTests(unittest.TestCase):
         self.bot.handle(self.photo)
         self.assertIn('2.000.000 đ', self.bot.send.call_args.args[0])
         self.assertIn('2026-12-03', self.bot.send.call_args.args[0])
+        self.assertIn('Người nhận: NGUYEN VAN MAU', self.bot.send.call_args.args[0])
+        self.assertIn('Nội dung chuyển khoản: Thanh toán mẫu', self.bot.send.call_args.args[0])
         button = self.bot.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]['callback_data']
         self.assertEqual(button, 'confirm-test:1')
 
@@ -39,6 +44,36 @@ class TelegramSandboxTests(unittest.TestCase):
         self.bot.handle(self.photo)
         self.assertIn('dòng #1', self.bot.send.call_args.args[0])
         self.assertEqual(self.parser.call_count, 1)
+
+    def test_missing_details_leave_receipt_available_for_confirmation(self):
+        self.parser.return_value = validate_receipt({
+            'amount_vnd': 2_000_000, 'transaction_date': '2026-12-03', 'direction': 'CHI',
+            'recipient_name': None, 'transfer_note': ['unexpected structure'],
+        })
+        self.bot.handle(self.photo)
+        self.assertIn('Người nhận: Không đọc được', self.bot.send.call_args.args[0])
+        self.assertIn('Nội dung chuyển khoản: Không đọc được', self.bot.send.call_args.args[0])
+        self.assertIn('inline_keyboard', self.bot.send.call_args.kwargs['reply_markup'])
+        self.bot.handle(self.photo)
+        self.assertEqual(self.parser.call_count, 1)
+
+    def test_legacy_pending_receipt_gets_details_without_creating_another_entry(self):
+        path = self.ledger.path.with_name('legacy.sqlite3')
+        fingerprint = hashlib.sha256(red_png()).hexdigest()
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute('''CREATE TABLE trial_receipts (
+                id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL,
+                transaction_date TEXT NOT NULL, direction TEXT NOT NULL, confirmed_at TEXT
+            )''')
+            conn.execute('INSERT INTO trial_receipts VALUES (17, ?, 1750000, ?, ?, NULL)',
+                         (fingerprint, '2026-12-03', 'CHI'))
+        self.bot.ledger = TestLedger(path)
+        self.bot.handle(self.photo)
+        entry = self.bot.ledger.find(fingerprint)
+        self.assertEqual((entry['id'], entry['amount'], entry['recipient_name'], entry['transfer_note']),
+                         (17, 1_750_000, 'NGUYEN VAN MAU', 'Thanh toán mẫu'))
+        self.assertIn('1.750.000 đ', self.bot.send.call_args.args[0])
+        self.assertIn('Nội dung chuyển khoản: Thanh toán mẫu', self.bot.send.call_args.args[0])
 
     def test_unapproved_chat_does_not_download_or_parse(self):
         self.photo['message']['chat'] = {'id': 67890, 'type': 'private'}
@@ -88,11 +123,13 @@ class TelegramSandboxTests(unittest.TestCase):
 
     def test_receipt_generation_uses_alternate_model_on_503(self):
         response = {'candidates': [{'finishReason': 'STOP', 'content': {'parts': [
-            {'text': '{"amount_vnd":2000000,"transaction_date":"2026-12-03","direction":"CHI"}'},
+            {'text': '{"amount_vnd":2000000,"transaction_date":"2026-12-03","direction":"CHI",'
+                     '"recipient_name":"NGUYEN VAN MAU","transfer_note":"Thanh toán mẫu"}'},
         ]}}]}
         with patch.dict('os.environ', {'GEMINI_API_KEY': 'fake-key'}), \
              patch('server.generate_content', side_effect=[(503, {}), (200, response)]) as gemini:
-            self.assertEqual(read_receipt(red_png(), 'image/png'), (2_000_000, '2026-12-03', 'CHI'))
+            self.assertEqual(read_receipt(red_png(), 'image/png'),
+                             (2_000_000, '2026-12-03', 'CHI', 'NGUYEN VAN MAU', 'Thanh toán mẫu'))
         self.assertEqual([c.args[1] for c in gemini.call_args_list], ['gemini-3.5-flash', 'gemini-3.5-flash-lite'])
 
 

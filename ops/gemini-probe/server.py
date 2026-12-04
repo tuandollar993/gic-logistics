@@ -87,7 +87,10 @@ def read_receipt(image, mime_type):
         raise SandboxError('Chưa cấu hình Gemini cho bot thử.')
     prompt = (
         'Đọc biên lai chuyển khoản VND đã thành công. Trả một đối tượng JSON gồm '
-        'amount_vnd (số nguyên dương), transaction_date (YYYY-MM-DD), và direction (THU hoặc CHI). '
+        'amount_vnd (số nguyên dương), transaction_date (YYYY-MM-DD), direction (THU hoặc CHI), '
+        'recipient_name (tên chủ tài khoản nhận tiền), transfer_note (nội dung chuyển khoản). '
+        'Chép hai trường văn bản như trên ảnh, giữ nguyên cách viết, không dịch và không thêm số tài khoản, '
+        'tên ngân hàng hoặc mã giao dịch từ các trường riêng. '
         'Xác định hướng tiền theo tài khoản Nguyễn Sơn Tuấn. Nếu biên lai ghi rõ chi tiền hoặc nhận tiền '
         'thì dùng hướng hiển thị. Điền null cho trường thiếu hoặc không chắc chắn. '
         'Nếu ảnh chỉ là mã QR hoặc không xác nhận giao dịch đã thành công, trả các trường null. '
@@ -96,7 +99,7 @@ def read_receipt(image, mime_type):
     payload = {'contents': [{'parts': [
         {'text': prompt},
         {'inline_data': {'mime_type': mime_type, 'data': base64.b64encode(image).decode('ascii')}},
-    ]}], 'generationConfig': {'responseMimeType': 'application/json', 'maxOutputTokens': 512}}
+    ]}], 'generationConfig': {'responseMimeType': 'application/json', 'maxOutputTokens': 1024}}
 
     for model in (MODEL, FALLBACK_MODEL):
         try:
