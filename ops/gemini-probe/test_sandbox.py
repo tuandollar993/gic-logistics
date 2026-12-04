@@ -30,20 +30,52 @@ class TelegramSandboxTests(unittest.TestCase):
         self.assertIn('2026-12-03', self.bot.send.call_args.args[0])
         self.assertIn('Người nhận: NGUYEN VAN MAU', self.bot.send.call_args.args[0])
         self.assertIn('Nội dung chuyển khoản: Thanh toán mẫu', self.bot.send.call_args.args[0])
+        preview = self.bot.send.call_args.args[0]
         button = self.bot.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]['callback_data']
-        self.assertEqual(button, 'confirm-test:1')
+        self.assertRegex(button, r'^confirm-test:1:[a-f0-9]{24}$')
 
         self.bot.handle(self.photo)
         self.assertEqual(self.parser.call_count, 1)
         callback = {'callback_query': {'id': 'fixture-click', 'data': button, 'from': {'id': 12345},
-                                       'message': {'chat': self.chat}}}
+                                       'message': {'chat': self.chat, 'message_id': 100, 'text': preview}}}
         self.bot.handle(callback)
-        self.assertEqual(self.bot.api.call_args.kwargs['text'], 'Đã ghi sổ thử.')
+        answer, edit = self.bot.api.call_args_list[-2:]
+        self.assertEqual(answer, call('answerCallbackQuery', callback_query_id='fixture-click',
+                                      text='Đã ghi sổ thử.'))
+        self.assertEqual(edit.args, ('editMessageText',))
+        self.assertEqual(edit.kwargs['reply_markup'], {'inline_keyboard': []})
+        self.assertIn('✅ Đã ghi sổ thử.', edit.kwargs['text'])
+        self.assertIn('Nội dung chuyển khoản: Thanh toán mẫu', edit.kwargs['text'])
         self.bot.handle(callback)
-        self.assertIn('đã ghi', self.bot.api.call_args.kwargs['text'])
+        self.assertEqual(self.bot.api.call_args.kwargs['text'], 'Biên lai này đã được ghi sổ thử.')
         self.bot.handle(self.photo)
         self.assertIn('dòng #1', self.bot.send.call_args.args[0])
         self.assertEqual(self.parser.call_count, 1)
+
+    def test_old_buttons_cannot_confirm_a_different_receipt_with_the_same_row_number(self):
+        self.bot.handle(self.photo)
+        old_button = self.bot.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.bot.ledger = TestLedger(self.ledger.path.with_name('fresh-ledger.sqlite3'))
+        new_image = red_png() + b'new image fixture'
+        self.bot._request.return_value = new_image
+        self.bot.handle(self.photo)
+        new_button = self.bot.send.call_args.kwargs['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.assertRegex(new_button, r'^confirm-test:1:[a-f0-9]{24}$')
+        self.assertNotEqual(old_button, new_button)
+        fingerprint = hashlib.sha256(new_image).hexdigest()
+
+        callback = {'callback_query': {'id': 'fixture-click', 'from': {'id': 12345},
+                                       'message': {'chat': self.chat}}}
+        for button in (old_button, 'confirm-test:1'):
+            callback['callback_query']['data'] = button
+            self.bot.handle(callback)
+            self.assertIn('đã hết hạn', self.bot.api.call_args.kwargs['text'])
+            self.assertIsNone(self.bot.ledger.find(fingerprint)['confirmed_at'])
+
+        callback['callback_query']['data'] = new_button
+        self.bot.handle(callback)
+        self.assertEqual(self.bot.api.call_args.kwargs['text'], 'Đã ghi sổ thử.')
+        self.assertIsNotNone(self.bot.ledger.find(fingerprint)['confirmed_at'])
 
     def test_missing_details_leave_receipt_available_for_confirmation(self):
         self.parser.return_value = validate_receipt({
@@ -72,6 +104,7 @@ class TelegramSandboxTests(unittest.TestCase):
         entry = self.bot.ledger.find(fingerprint)
         self.assertEqual((entry['id'], entry['amount'], entry['recipient_name'], entry['transfer_note']),
                          (17, 1_750_000, 'NGUYEN VAN MAU', 'Thanh toán mẫu'))
+        self.assertRegex(entry['confirmation_token'], r'^[a-f0-9]{24}$')
         self.assertIn('1.750.000 đ', self.bot.send.call_args.args[0])
         self.assertIn('Nội dung chuyển khoản: Thanh toán mẫu', self.bot.send.call_args.args[0])
 

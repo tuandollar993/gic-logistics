@@ -9,7 +9,9 @@ Trong Environment của **service thử**, giữ `GEMINI_API_KEY` và cấu hìn
 
 Khi có đủ biến, service dùng `getMe` xác minh danh tính trước khi đăng ký webhook `/telegram-test-webhook`. Không đưa token hoặc key vào mã nguồn, log hay tin nhắn. Khi chưa có token thử, service chỉ chạy kiểm tra Gemini bằng ảnh màu đỏ tự tạo.
 
-Sau khi log có `GIDO_TELEGRAM_TEST active=1`, gửi biên lai mẫu JPEG, PNG hoặc WebP dưới 5 MB qua chat riêng. Đối chiếu ngày, chiều giao dịch, số tiền, người nhận và nội dung chuyển khoản rồi bấm **Xác nhận ghi sổ thử**. Nếu ảnh thiếu người nhận hoặc nội dung, bản xem trước hiện **Không đọc được** ở trường tương ứng. Gửi lại cùng tệp và xác nhận lại để kiểm tra không phát sinh bản ghi thứ hai. Sổ thử là SQLite tạm thời trên instance Render, chỉ lưu các trường trên và mã băm ảnh. Khi instance khởi động lại, dữ liệu thử có thể mất. Cơ chế chống trùng này áp dụng cho ảnh có nội dung byte giống nhau trong vòng đời sổ thử.
+Sau khi log có `GIDO_TELEGRAM_TEST active=1`, gửi biên lai mẫu JPEG, PNG hoặc WebP dưới 5 MB qua chat riêng. Đối chiếu ngày, chiều giao dịch, số tiền, người nhận và nội dung chuyển khoản rồi bấm **Xác nhận ghi sổ thử**. Nếu ảnh thiếu người nhận hoặc nội dung, bản xem trước hiện **Không đọc được** ở trường tương ứng. Khi ghi thành công, bot cập nhật tin nhắn thành **Đã ghi sổ thử**. Gửi lại cùng tệp để kiểm tra không phát sinh bản ghi thứ hai.
+
+Sổ thử dùng SQLite tạm thời trên instance Render và có thể mất dữ liệu khi instance khởi động lại. Nút xác nhận hết hạn nếu bản ghi tương ứng không còn. Gửi lại ảnh để tạo nút mới. Cơ chế chống trùng áp dụng cho ảnh có nội dung byte giống nhau trong vòng đời sổ thử.
 
 Kiểm tra cục bộ từ thư mục gốc:
 

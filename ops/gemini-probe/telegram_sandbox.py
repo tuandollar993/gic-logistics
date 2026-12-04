@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 TEST_HOST = 'gido-gemini-oregon-probe.onrender.com'
 TEST_BOT_USERNAME = 'gidobaocao_bot'
+REVIEW_REMINDER = 'Đối chiếu thông tin trước khi xác nhận.'
 
 
 class SandboxError(RuntimeError):
@@ -62,35 +63,46 @@ class TestLedger:
                 direction TEXT NOT NULL,
                 confirmed_at TEXT,
                 recipient_name TEXT,
-                transfer_note TEXT
+                transfer_note TEXT,
+                confirmation_token TEXT
             )''')
             columns = {row[1] for row in conn.execute('PRAGMA table_info(trial_receipts)')}
             for column in ('recipient_name', 'transfer_note'):
                 if column not in columns:
                     conn.execute(f'ALTER TABLE trial_receipts ADD COLUMN {column} TEXT')
+            if 'confirmation_token' not in columns:
+                conn.execute('ALTER TABLE trial_receipts ADD COLUMN confirmation_token TEXT')
+                conn.execute('UPDATE trial_receipts SET confirmation_token = lower(hex(randomblob(12)))')
 
     def find(self, fingerprint):
         with closing(sqlite3.connect(self.path)) as conn:
             conn.row_factory = sqlite3.Row
             return conn.execute('''SELECT id, amount, transaction_date, direction, confirmed_at,
-                                          recipient_name, transfer_note
+                                          recipient_name, transfer_note, confirmation_token
                                    FROM trial_receipts WHERE fingerprint = ?''', (fingerprint,)).fetchone()
 
     def add_pending(self, fingerprint, receipt):
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute('''INSERT INTO trial_receipts
-                                (fingerprint, amount, transaction_date, direction, recipient_name, transfer_note)
-                            VALUES (?, ?, ?, ?, ?, ?)
+                                (fingerprint, amount, transaction_date, direction,
+                                 recipient_name, transfer_note, confirmation_token)
+                            VALUES (?, ?, ?, ?, ?, ?, lower(hex(randomblob(12))))
                             ON CONFLICT(fingerprint) DO UPDATE SET
                                 recipient_name = excluded.recipient_name, transfer_note = excluded.transfer_note
                             WHERE confirmed_at IS NULL AND recipient_name IS NULL AND transfer_note IS NULL''',
                          (fingerprint, *receipt))
         return self.find(fingerprint)
 
-    def confirm(self, receipt_id):
+    def confirm(self, receipt_id, confirmation_token):
         with closing(sqlite3.connect(self.path)) as conn, conn:
-            return conn.execute('UPDATE trial_receipts SET confirmed_at = CURRENT_TIMESTAMP '
-                                'WHERE id = ? AND confirmed_at IS NULL', (receipt_id,)).rowcount == 1
+            identity = (receipt_id, confirmation_token)
+            updated = conn.execute('''UPDATE trial_receipts SET confirmed_at = CURRENT_TIMESTAMP
+                                      WHERE id = ? AND confirmation_token = ? AND confirmed_at IS NULL''', identity)
+            if updated.rowcount:
+                return 'recorded'
+            row = conn.execute('SELECT 1 FROM trial_receipts WHERE id = ? AND confirmation_token = ?',
+                               identity).fetchone()
+            return 'already_recorded' if row else 'expired'
 
 
 def _photo_mime(data):
@@ -199,17 +211,37 @@ class TestBot:
     def send(self, text, **fields):
         self.api('sendMessage', chat_id=self.chat_id, text=text, **fields)
 
+    def _confirm_receipt(self, callback):
+        message = callback.get('message') or {}
+        if not self._allowed(message.get('chat') or {}, callback.get('from') or {}):
+            return
+
+        data = callback.get('data') or ''
+        match = re.fullmatch(r'confirm-test:([1-9]\d{0,12}):([a-f0-9]{24})', data)
+        if match:
+            status = self.ledger.confirm(int(match[1]), match[2])
+        elif re.fullmatch(r'confirm-test:[1-9]\d{0,12}', data):
+            status = 'expired'
+        else:
+            return
+
+        reply = {
+            'recorded': 'Đã ghi sổ thử.',
+            'already_recorded': 'Biên lai này đã được ghi sổ thử.',
+            'expired': 'Nút xác nhận đã hết hạn. Gửi lại ảnh để tạo bản xem trước mới.',
+        }[status]
+        print(f'GIDO_TELEGRAM_TEST confirmed={int(status == "recorded")} status={status}', flush=True)
+        self.api('answerCallbackQuery', callback_query_id=callback['id'], text=reply)
+        if status == 'recorded' and message.get('message_id') and message.get('text'):
+            receipt_text = message['text'].removesuffix('\n' + REVIEW_REMINDER)
+            self.api('editMessageText', chat_id=self.chat_id, message_id=message['message_id'],
+                     text=f'{receipt_text}\n✅ {reply}', reply_markup={'inline_keyboard': []},
+                     link_preview_options={'is_disabled': True})
+
     def handle(self, update):
         callback = update.get('callback_query')
         if callback:
-            message = callback.get('message') or {}
-            if self._allowed(message.get('chat') or {}, callback.get('from') or {}):
-                confirm = re.fullmatch(r'confirm-test:([1-9]\d{0,12})', callback.get('data') or '')
-                if confirm:
-                    recorded = self.ledger.confirm(int(confirm[1]))
-                    self.api('answerCallbackQuery', callback_query_id=callback['id'],
-                             text='Đã ghi sổ thử.' if recorded else 'Giao dịch đã ghi hoặc không còn trong sổ thử.')
-                    print(f'GIDO_TELEGRAM_TEST confirmed={int(recorded)}', flush=True)
+            self._confirm_receipt(callback)
             return
 
         message = update.get('message') or {}
@@ -238,7 +270,7 @@ class TestBot:
         except SandboxError as exc:
             self.send(str(exc))
             return
-        receipt_id, amount, transaction_date, direction, confirmed, recipient_name, transfer_note = row
+        receipt_id, amount, transaction_date, direction, confirmed, recipient_name, transfer_note, token = row
         if confirmed:
             self.send(f'Ảnh này đã ghi sổ thử ở dòng #{receipt_id}. Không tạo dòng mới.')
             print('GIDO_TELEGRAM_TEST duplicate=1', flush=True)
@@ -247,10 +279,9 @@ class TestBot:
         recipient_name = recipient_name or 'Không đọc được'
         transfer_note = transfer_note or 'Không đọc được'
         self.send(f'BIÊN LAI THỬ #{receipt_id}\n{direction} {amount_label} đ\nNgày {transaction_date}\n'
-                  f'Người nhận: {recipient_name}\nNội dung chuyển khoản: {transfer_note}\n'
-                  'Đối chiếu thông tin trước khi xác nhận.',
+                  f'Người nhận: {recipient_name}\nNội dung chuyển khoản: {transfer_note}\n{REVIEW_REMINDER}',
                   link_preview_options={'is_disabled': True},
                   reply_markup={'inline_keyboard': [[
-                      {'text': 'Xác nhận ghi sổ thử', 'callback_data': f'confirm-test:{receipt_id}'}
+                      {'text': 'Xác nhận ghi sổ thử', 'callback_data': f'confirm-test:{receipt_id}:{token}'}
                   ]]})
         print('GIDO_TELEGRAM_TEST preview=1', flush=True)
