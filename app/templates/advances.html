@@ -854,7 +854,14 @@
 
                         <div class="col-md-6">
                             <label class="form-label small fw-bold">Hóa đơn đối tác / Link file:</label>
-                            <input type="text" name="partner_invoice" id="edit_partner_invoice" class="form-control form-control-sm">
+                            <div class="input-group input-group-sm">
+                                <input type="text" name="partner_invoice" id="edit_partner_invoice" class="form-control form-control-sm">
+                                <input type="file" id="edit_partner_invoice_file" class="d-none" accept=".jpg,.jpeg,.png,.webp,.pdf" onchange="uploadAdvanceAttachment(this, 'edit_partner_invoice')">
+                                <button type="button" class="btn btn-outline-primary" id="btnUploadPartnerInvoice" onclick="document.getElementById('edit_partner_invoice_file').click()" title="Tải file PDF/Ảnh lên Supabase">
+                                    <i class="fa-solid fa-upload"></i> Tải file
+                                </button>
+                            </div>
+                            <div id="edit_partner_invoice_status" class="form-text small"></div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label small fw-bold">Link Bill ck (Telegram / UNC / Supabase):</label>
@@ -1210,6 +1217,8 @@ function openEditModal(trans) {
 
     // Documents & Status
     document.getElementById('edit_partner_invoice').value = trans.partner_invoice || '';
+    const invUploadStatus = document.getElementById('edit_partner_invoice_status');
+    if (invUploadStatus) invUploadStatus.textContent = '';
     document.getElementById('edit_bill_link').value = trans.bill_link || '';
     document.getElementById('edit_advance_refund').value = trans.advance_refund || '';
     
@@ -1232,6 +1241,38 @@ function openEditModal(trans) {
 
     const modal = new bootstrap.Modal(document.getElementById('editAdvanceModal'));
     modal.show();
+}
+
+async function uploadAdvanceAttachment(fileInput, targetInputId) {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    const statusEl = document.getElementById('edit_partner_invoice_status');
+    if (statusEl) {
+        statusEl.className = 'form-text small text-primary';
+        statusEl.textContent = 'Đang tải file lên Supabase...';
+    }
+    try {
+        const fd = new FormData();
+        fd.append('file', file);
+        if (currentEditingId) fd.append('transaction_id', String(currentEditingId));
+        const resp = await fetch("{{ url_for('advances.upload_bill_api') }}", { method: 'POST', body: fd });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok || !data.bill_url) {
+            throw new Error((data && data.message) || ('HTTP ' + resp.status));
+        }
+        document.getElementById(targetInputId).value = window.location.origin + data.bill_url;
+        if (statusEl) {
+            statusEl.className = 'form-text small text-success';
+            statusEl.textContent = 'Đã tải lên: ' + data.bill_id;
+        }
+    } catch (err) {
+        if (statusEl) {
+            statusEl.className = 'form-text small text-danger';
+            statusEl.textContent = 'Lỗi tải file: ' + err.message;
+        }
+    } finally {
+        fileInput.value = '';
+    }
 }
 
 // Bill Preview Modal Controller
