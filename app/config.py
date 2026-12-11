@@ -69,7 +69,7 @@ class Config:
     GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
     OCR_SERVICE_URL = os.getenv('OCR_SERVICE_URL', '').strip()
     OCR_SERVICE_TOKEN = os.getenv('OCR_SERVICE_TOKEN', '').strip()
-    OCR_SERVICE_TIMEOUT = int(os.getenv('OCR_SERVICE_TIMEOUT', '35') or 35)
+    OCR_SERVICE_TIMEOUT = int(os.getenv('OCR_SERVICE_TIMEOUT', '60') or 60)
     ALLOWED_CHAT_IDS = [
         cid.strip() for cid in (os.getenv('ALLOWED_CHAT_IDS') or os.getenv('ALLOWED_CHAT_ID') or '-5294577893,5749845754').split(',')
         if cid.strip()

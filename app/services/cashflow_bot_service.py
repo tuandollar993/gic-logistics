@@ -80,14 +80,14 @@ def get_ocr_service_timeout():
     if not raw:
         try:
             from flask import current_app
-            raw = current_app.config.get('OCR_SERVICE_TIMEOUT', 35)
+            raw = current_app.config.get('OCR_SERVICE_TIMEOUT', 60)
         except Exception:
-            raw = 35
+            raw = 60
     try:
         val = int(raw)
-        return max(5, min(val, 55))
+        return max(5, min(val, 90))
     except Exception:
-        return 35
+        return 60
 
 
 class OcrClientError(RuntimeError):
@@ -612,7 +612,41 @@ def _resolve_ocr_endpoint(endpoint_path):
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, target_path, '', '', ''))
 
 
-def _call_oregon_ocr(endpoint_path, payload, trace_id=None):
+def _wake_oregon_service(target_url, timeout=60):
+    """Ping root of Oregon service to wake it from Render free-tier sleep."""
+    try:
+        parsed = urllib.parse.urlparse(target_url)
+        root = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, '/', '', '', ''))
+        requests.get(root, timeout=timeout, allow_redirects=False)
+        return True
+    except Exception:
+        return False
+
+
+def _call_oregon_ocr(endpoint_path, payload, trace_id=None, max_attempts=2):
+    """Call Oregon OCR with one automatic retry on timeout / cold start / 502 / 504."""
+    target_url = _resolve_ocr_endpoint(endpoint_path)
+    if not target_url:
+        return None
+    trace_id = trace_id or f"cf-{uuid.uuid4().hex[:12]}"
+    _wake_oregon_service(target_url)
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return _call_oregon_ocr_once(endpoint_path, payload, trace_id=trace_id)
+        except OcrClientError as e:
+            last_err = e
+            msg = str(e)
+            retryable = ('Hết thời gian' in msg) or ('Không thể kết nối' in msg) or ('UPSTREAM' in msg) or ('HTTP_502' in msg)
+            if not retryable or attempt >= max_attempts:
+                raise
+            print(f"[CashflowBot] OCR_CLIENT trace_id={trace_id} retry attempt={attempt + 1}", flush=True)
+            _wake_oregon_service(target_url, timeout=30)
+            time.sleep(2)
+    raise last_err
+
+
+def _call_oregon_ocr_once(endpoint_path, payload, trace_id=None):
     target_url = _resolve_ocr_endpoint(endpoint_path)
     if not target_url:
         return None
